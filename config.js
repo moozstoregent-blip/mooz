@@ -31,6 +31,9 @@ module.exports = {
   // Pazaryeri
   commissionRate: 0.10,   // platform komisyonu (%10) - ileride kategori/satici bazli olacak
 
+  // Destek tiketi: satici yanit suresi (saat). Asilirsa tiket "gec" isaretlenir.
+  ticketSlaHours: 48,
+
   // BTW / KDV (Belcika standart oran %21). Fiyatlar KDV DAHIL gosterilir.
   btwRate: 0.21,
 

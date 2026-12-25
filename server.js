@@ -142,6 +142,15 @@ function buildCtx(req, res) {
     ? db.prepare("SELECT COUNT(*) AS n FROM seller_orders WHERE store_id = ? AND seen = 0").get(myStore.id).n
     : 0;
 
+  // Satici icin cevap bekleyen acik tiket sayisi (son yazan alici/admin)
+  const openTickets = (user && user.role === 'seller' && myStore)
+    ? db.prepare("SELECT COUNT(*) AS n FROM tickets WHERE store_id = ? AND status = 'open' AND last_role <> 'seller'").get(myStore.id).n
+    : 0;
+  // Admin (support) icin acik tiket sayisi
+  const adminOpenTickets = (user && user.role === 'admin' && hasPerm(user, 'support'))
+    ? db.prepare("SELECT COUNT(*) AS n FROM tickets WHERE status = 'open'").get().n
+    : 0;
+
   // Dil: cerez varsa manuel secim, yoksa tarayici dili (Accept-Language), o da yoksa varsayilan
   const lang = config.languages.includes(cookies.mooz_lang)
     ? cookies.mooz_lang
@@ -166,6 +175,8 @@ function buildCtx(req, res) {
     favSet,
     favCount: favSet.size,
     newOrders,
+    openTickets,
+    adminOpenTickets,
     couponCode,
     hasPerm: (key) => hasPerm(user, key),
     params: {}, query: {}, body: {},
@@ -1349,6 +1360,160 @@ add('POST', '/seller/orders/:id/status', (ctx) => {
     }
   }
   ctx.redirect('/seller/orders');
+});
+
+// =========================================================================
+//  DESTEK / ANLASMAZLIK TIKETLERI  (alici <-> satici, admin hakem)
+// =========================================================================
+const TICKET_CATEGORIES = ['warranty', 'return', 'payment', 'delivery', 'product', 'other'];
+
+// SLA damgasi: SQLite datetime('now') ile kiyaslanabilir UTC 'YYYY-MM-DD HH:MM:SS'
+function ticketSlaStamp() {
+  return new Date(Date.now() + (config.ticketSlaHours || 48) * 3600000)
+    .toISOString().slice(0, 19).replace('T', ' ');
+}
+
+// Tiketi yukle + bakan kisinin rolunu belirle. Yetkisizse 403/404 gonderir, null doner.
+function loadTicketForViewer(ctx, id) {
+  const ticket = db.prepare('SELECT * FROM tickets WHERE id = ?').get(id);
+  if (!ticket) { ctx.title = 'Bulunamadi'; ctx.send(pages.notFound(ctx), 404); return null; }
+  let role = null;
+  if (ctx.user.role === 'admin' && hasPerm(ctx.user, 'support')) role = 'admin';
+  else if (ctx.user.role === 'seller' && ctx.myStore && ctx.myStore.id === ticket.store_id) role = 'seller';
+  else if (ctx.user.id === ticket.buyer_id) role = 'buyer';
+  if (!role) { ctx.send('Yetkiniz yok.', 403); return null; }
+  return { ticket, role };
+}
+
+// Yeni mesajda karsi taraf(lar)a bildirim maili (fire-and-forget).
+function sendTicketEmail(ticketId, authorRole) {
+  try {
+    const tk = db.prepare(`SELECT t.id, t.subject, t.order_id, u.email AS buyer_email,
+        su.email AS seller_email, s.name AS store_name
+      FROM tickets t
+      JOIN users u ON u.id = t.buyer_id
+      JOIN stores s ON s.id = t.store_id
+      JOIN users su ON su.id = s.user_id
+      WHERE t.id = ?`).get(ticketId);
+    if (!tk) return;
+    const subj = tk.subject || ('#' + tk.id);
+    const link = '/tickets/' + tk.id;
+    const recipients = [];
+    if (authorRole === 'buyer') recipients.push(tk.seller_email);
+    else if (authorRole === 'seller') recipients.push(tk.buyer_email);
+    else { recipients.push(tk.buyer_email, tk.seller_email); } // admin -> ikisi
+    const site = (process.env.PUBLIC_URL || '').replace(/\/+$/, '');
+    const url = site ? site + link : link;
+    const body =
+      '<p>Er is een nieuw bericht in support-ticket <b>' + H.esc(subj) + '</b>' +
+      (tk.order_id ? ' (bestelling #' + tk.order_id + ')' : '') + '.</p>' +
+      '<p>Open <a href="' + H.esc(url) + '">' + config.brand.name + '</a> om te antwoorden.</p>';
+    recipients.filter(Boolean).forEach(to => {
+      mailer.send({
+        to,
+        subject: config.brand.name + ' — Nieuw bericht in ticket: ' + subj,
+        html: mailer.layout('Nieuw support-bericht', body),
+        text: 'Nieuw bericht in support-ticket "' + subj + '". Open ' + link + ' om te antwoorden.',
+      }).catch(() => {});
+    });
+  } catch (e) { console.log('[MAIL] sendTicketEmail hata:', e && e.message); }
+}
+
+// Alici: bir satici-siparisinden destek tiketi acar
+add('POST', '/tickets', (ctx) => {
+  if (!requireLogin(ctx)) return;
+  const so = db.prepare(`SELECT so.*, o.buyer_id FROM seller_orders so JOIN orders o ON o.id = so.order_id WHERE so.id = ?`)
+    .get(ctx.body.seller_order_id);
+  if (!so || so.buyer_id !== ctx.user.id) { ctx.flashMsg(ctx.t('fl_order_notfound')); return ctx.redirect('/orders'); }
+  const msg = (ctx.body.message || '').toString().trim().slice(0, 2000);
+  if (!msg) { ctx.flashMsg(ctx.t('tk_fl_empty')); return ctx.redirect('/orders/' + so.order_id); }
+  const category = TICKET_CATEGORIES.includes(ctx.body.category) ? ctx.body.category : 'other';
+  const subject = (ctx.body.subject || '').toString().trim().slice(0, 120);
+  const info = db.prepare(`INSERT INTO tickets (order_id, seller_order_id, store_id, buyer_id, subject, category, status, last_role, due_at)
+    VALUES (?,?,?,?,?,?,'open','buyer',?)`).run(so.order_id, so.id, so.store_id, ctx.user.id, subject, category, ticketSlaStamp());
+  const tid = Number(info.lastInsertRowid);
+  db.prepare("INSERT INTO ticket_messages (ticket_id, author_role, author_id, body) VALUES (?, 'buyer', ?, ?)").run(tid, ctx.user.id, msg);
+  sendTicketEmail(tid, 'buyer');
+  ctx.flashMsg(ctx.t('tk_fl_opened'));
+  ctx.redirect('/tickets/' + tid);
+});
+
+// Alici: kendi tiketleri
+add('GET', '/tickets', (ctx) => {
+  if (!requireLogin(ctx)) return;
+  const rows = db.prepare(`SELECT t.*, s.name AS store_name,
+      (SELECT body FROM ticket_messages WHERE ticket_id = t.id ORDER BY id DESC LIMIT 1) AS last_msg,
+      (t.status='open' AND t.last_role<>'seller' AND t.due_at IS NOT NULL AND t.due_at < datetime('now')) AS is_late
+    FROM tickets t JOIN stores s ON s.id = t.store_id
+    WHERE t.buyer_id = ? ORDER BY t.updated_at DESC`).all(ctx.user.id);
+  ctx.title = ctx.t('tk_title');
+  ctx.send(pages.tickets(ctx, { rows, role: 'buyer' }));
+});
+
+// Tiket detayi (sohbet) - alici / satici / admin
+add('GET', '/tickets/:id', (ctx) => {
+  if (!requireLogin(ctx)) return;
+  const res = loadTicketForViewer(ctx, ctx.params.id); if (!res) return;
+  const { ticket, role } = res;
+  const messages = db.prepare(`SELECT m.*, u.name AS author_name FROM ticket_messages m
+    JOIN users u ON u.id = m.author_id WHERE m.ticket_id = ? ORDER BY m.id ASC`).all(ticket.id);
+  const meta = db.prepare(`SELECT s.name AS store_name, u.name AS buyer_name FROM tickets t
+    JOIN stores s ON s.id = t.store_id JOIN users u ON u.id = t.buyer_id WHERE t.id = ?`).get(ticket.id);
+  ctx.title = ctx.t('tk_title') + ' #' + ticket.id;
+  ctx.send(pages.ticketDetail(ctx, { ticket, messages, viewerRole: role, meta }));
+});
+
+// Tikete yanit yaz
+add('POST', '/tickets/:id/reply', (ctx) => {
+  if (!requireLogin(ctx)) return;
+  const res = loadTicketForViewer(ctx, ctx.params.id); if (!res) return;
+  const { ticket, role } = res;
+  const msg = (ctx.body.message || '').toString().trim().slice(0, 2000);
+  if (!msg) { ctx.flashMsg(ctx.t('tk_fl_empty')); return ctx.redirect('/tickets/' + ticket.id); }
+  db.prepare('INSERT INTO ticket_messages (ticket_id, author_role, author_id, body) VALUES (?,?,?,?)')
+    .run(ticket.id, role, ctx.user.id, msg);
+  // SLA: alici yazarsa saat baslar; satici yazarsa durur; admin degistirmez
+  let due = ticket.due_at;
+  if (role === 'buyer') due = ticketSlaStamp();
+  else if (role === 'seller') due = null;
+  db.prepare("UPDATE tickets SET last_role=?, status='open', due_at=?, updated_at=datetime('now') WHERE id=?")
+    .run(role, due, ticket.id);
+  sendTicketEmail(ticket.id, role);
+  ctx.redirect('/tickets/' + ticket.id);
+});
+
+// Tiketi cozuldu olarak kapat (her taraf kapatabilir)
+add('POST', '/tickets/:id/close', (ctx) => {
+  if (!requireLogin(ctx)) return;
+  const res = loadTicketForViewer(ctx, ctx.params.id); if (!res) return;
+  db.prepare("UPDATE tickets SET status='resolved', due_at=NULL, updated_at=datetime('now') WHERE id=?").run(res.ticket.id);
+  ctx.flashMsg(ctx.t('tk_fl_closed'));
+  ctx.redirect('/tickets/' + res.ticket.id);
+});
+
+// Satici: kendi magazasinin tiketleri
+add('GET', '/seller/tickets', (ctx) => {
+  if (!requireRole(ctx, 'seller')) return;
+  if (!ctx.myStore) { ctx.flashMsg(ctx.t('fl_store_notfound')); return ctx.redirect('/seller'); }
+  const rows = db.prepare(`SELECT t.*, u.name AS buyer_name,
+      (SELECT body FROM ticket_messages WHERE ticket_id = t.id ORDER BY id DESC LIMIT 1) AS last_msg,
+      (t.status='open' AND t.last_role<>'seller' AND t.due_at IS NOT NULL AND t.due_at < datetime('now')) AS is_late
+    FROM tickets t JOIN users u ON u.id = t.buyer_id
+    WHERE t.store_id = ? ORDER BY (t.status='open' AND t.last_role<>'seller') DESC, t.updated_at DESC`).all(ctx.myStore.id);
+  ctx.title = ctx.t('tk_title');
+  ctx.send(pages.tickets(ctx, { rows, role: 'seller' }));
+});
+
+// Admin: tum tiketler (support yetkisi)
+add('GET', '/admin/tickets', (ctx) => {
+  if (!requirePerm(ctx, 'support')) return;
+  const rows = db.prepare(`SELECT t.*, s.name AS store_name, u.name AS buyer_name,
+      (SELECT body FROM ticket_messages WHERE ticket_id = t.id ORDER BY id DESC LIMIT 1) AS last_msg,
+      (t.status='open' AND t.last_role<>'seller' AND t.due_at IS NOT NULL AND t.due_at < datetime('now')) AS is_late
+    FROM tickets t JOIN stores s ON s.id = t.store_id JOIN users u ON u.id = t.buyer_id
+    ORDER BY CASE t.status WHEN 'open' THEN 0 ELSE 1 END, t.updated_at DESC`).all();
+  ctx.title = ctx.t('tk_title');
+  ctx.send(pages.tickets(ctx, { rows, role: 'admin' }));
 });
 
 // =========================================================================

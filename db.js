@@ -173,6 +173,31 @@ db.exec(`
     created_at      TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
   );
+
+  -- Destek / anlasmazlik tiketleri (alici <-> satici, admin hakem)
+  CREATE TABLE IF NOT EXISTS tickets (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id        INTEGER REFERENCES orders(id),
+    seller_order_id INTEGER REFERENCES seller_orders(id),
+    store_id        INTEGER NOT NULL REFERENCES stores(id),
+    buyer_id        INTEGER NOT NULL REFERENCES users(id),
+    subject         TEXT NOT NULL DEFAULT '',
+    category        TEXT NOT NULL DEFAULT 'other',   -- warranty|return|payment|delivery|product|other
+    status          TEXT NOT NULL DEFAULT 'open',    -- open | resolved
+    last_role       TEXT NOT NULL DEFAULT 'buyer',   -- en son yazan: buyer | seller | admin
+    due_at          TEXT,                            -- satici yanit SLA'si (dolu ve gecmisse "gec")
+    created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS ticket_messages (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id   INTEGER NOT NULL REFERENCES tickets(id),
+    author_role TEXT NOT NULL,                       -- buyer | seller | admin
+    author_id   INTEGER NOT NULL REFERENCES users(id),
+    body        TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+  );
 `);
 
 // Odeme saglayici satirlarini garanti et (keyler bos; admin panelden girilir)

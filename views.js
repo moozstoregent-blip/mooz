@@ -34,8 +34,9 @@ function layout(ctx, body) {
     right = `
       <a class="btn btn-ghost" href="/favorites">&#x2665; ${esc(t('fav_mine'))}${ctx.favCount ? ' (' + ctx.favCount + ')' : ''}</a>
       <a class="btn btn-ghost" href="/orders">${esc(t('orders'))}</a>
+      ${user.role === 'buyer' ? `<a class="btn btn-ghost" href="/tickets">${esc(t('tk_nav'))}</a>` : ''}
       <a class="btn btn-brand" href="/cart">${esc(t('cart'))}${ctx.cartCount ? ' (' + ctx.cartCount + ')' : ''}</a>
-      ${user.role === 'seller' ? `<a class="btn btn-ghost nav-badge-wrap" href="/seller">${esc(t('seller_panel'))}${ctx.newOrders ? `<span class="nav-badge">${ctx.newOrders}</span>` : ''}</a>` : ''}
+      ${user.role === 'seller' ? `<a class="btn btn-ghost nav-badge-wrap" href="/seller">${esc(t('seller_panel'))}${(ctx.newOrders + (ctx.openTickets || 0)) ? `<span class="nav-badge">${ctx.newOrders + (ctx.openTickets || 0)}</span>` : ''}</a>` : ''}
       ${user.role === 'admin' ? `<a class="btn btn-ghost" href="/admin">${esc(t('admin'))}</a>` : ''}
       <span class="hi">${esc(user.name)}</span>
       <form action="/logout" method="post" style="display:inline"><button class="btn btn-ghost" type="submit">${esc(t('logout'))}</button></form>`;
@@ -157,6 +158,21 @@ function orderBadge(t, st) {
   if (st === 'odendi') return `<span class="badge ok">${esc(t('paid'))}</span>`;
   if (st === 'iptal') return `<span class="badge off">${esc(t('ord_cancelled'))}</span>`;
   return `<span class="badge warn">${esc(t('ord_pending'))}</span>`;
+}
+
+// Tiket kategori etiketi
+function tkCat(t, c) {
+  const list = ['warranty', 'return', 'payment', 'delivery', 'product', 'other'];
+  return t('tk_cat_' + (list.includes(c) ? c : 'other'));
+}
+
+// Tiket durum rozeti (genel; tum roller icin ayni mantik)
+function tkBadge(ctx, r) {
+  const t = ctx.t;
+  if (r.status === 'resolved') return `<span class="badge" style="background:#e5e7eb;color:#374151">${esc(t('tk_st_resolved'))}</span>`;
+  if (Number(r.is_late)) return `<span class="badge off">${esc(t('tk_st_late'))}</span>`;
+  if (r.last_role !== 'seller') return `<span class="badge warn">${esc(t('tk_st_waiting'))}</span>`;
+  return `<span class="badge info">${esc(t('tk_st_answered'))}</span>`;
 }
 
 // Odeme saglayici/yontem etiketi
@@ -484,6 +500,7 @@ const pages = {
       <div class="panel-links">
         <a class="btn btn-ghost" href="/seller/products">${esc(t('sp_manage_products'))}</a>
         <a class="btn btn-ghost nav-badge-wrap" href="/seller/orders">${esc(t('sp_incoming'))}${ctx.newOrders ? `<span class="nav-badge">${ctx.newOrders}</span>` : ''}</a>
+        <a class="btn btn-ghost nav-badge-wrap" href="/seller/tickets">${esc(t('tk_nav'))}${ctx.openTickets ? `<span class="nav-badge">${ctx.openTickets}</span>` : ''}</a>
         ${store.status === 'active' ? `<a class="btn btn-ghost" href="/store/${esc(store.slug)}">${esc(t('sp_view_store'))}</a>` : ''}
       </div>
       <div class="auth-card" style="max-width:none;margin:18px 0 0">
@@ -580,6 +597,7 @@ const pages = {
     if (ctx.hasPerm('finance')) navLinks.push(`<a class="btn btn-light" href="/admin/payouts">${esc(t('po_nav'))}</a>`);
     if (ctx.hasPerm('finance')) navLinks.push(`<a class="btn btn-light" href="/admin/returns">${esc(t('rt_nav'))}</a>`);
     if (ctx.hasPerm('support')) navLinks.push(`<a class="btn btn-light" href="/admin/orders">${esc(t('ao_nav'))}</a>`);
+    if (ctx.hasPerm('support')) navLinks.push(`<a class="btn btn-light nav-badge-wrap" href="/admin/tickets">${esc(t('tk_nav'))}${ctx.adminOpenTickets ? `<span class="nav-badge">${ctx.adminOpenTickets}</span>` : ''}</a>`);
     const navBar = navLinks.length ? `<div class="admin-nav">${navLinks.join('')}</div>` : '';
 
     // Finans ozeti (sadece finance yetkisi)
@@ -1036,12 +1054,23 @@ const pages = {
           </form>
         </details>`
         : (retLabel ? `<div class="sum-line"><span>${esc(t('rt_status'))}</span><span>${retLabel}</span></div>` : '');
+      const tkBlock = `
+        <details class="ret-request"><summary>${esc(t('tk_open'))}</summary>
+          <form action="/tickets" method="post" class="ret-req-form">
+            <input type="hidden" name="seller_order_id" value="${so.id}">
+            <select name="category">${['warranty', 'return', 'payment', 'delivery', 'product', 'other'].map(c => `<option value="${c}">${esc(tkCat(t, c))}</option>`).join('')}</select>
+            <input name="subject" maxlength="120" placeholder="${esc(t('tk_subject_ph'))}">
+            <textarea name="message" rows="2" placeholder="${esc(t('tk_msg_ph'))}" maxlength="2000" required></textarea>
+            <button class="btn btn-light" type="submit">${esc(t('tk_open_btn'))}</button>
+          </form>
+        </details>`;
       return `<div class="order-seller">
         <div class="os-head"><a href="/store/${esc(so.store_slug)}">\u{1F3EA} ${esc(so.store_name)}</a> ${soBadge(t, so.status)}</div>
         ${items}
         ${ship}
         <div class="sum-line muted"><span>${esc(t('subtotal'))}</span><span>${ctx.price(so.subtotal_cents, so.currency)}</span></div>
         ${retBlock}
+        ${tkBlock}
       </div>`;
     }).join('');
     return layout(ctx, `
@@ -1086,6 +1115,73 @@ const pages = {
     return layout(ctx, `
       <div class="panel-head seller"><div><h1>${esc(t('so_title'))}</h1><p class="muted">${sellerOrders.length} ${esc(t('so_count'))}${newCount ? ` &middot; ${newCount} ${esc(t('so_new'))}` : ''}</p></div></div>
       ${cards}`);
+  },
+
+  // Tiket listesi (role: buyer | seller | admin)
+  tickets(ctx, { rows, role }) {
+    const t = ctx.t;
+    const base = role === 'seller' ? '/seller/tickets' : role === 'admin' ? '/admin/tickets' : '/tickets';
+    const backLink = role === 'seller' ? `<a class="back" href="/seller">&larr; ${esc(t('seller_panel'))}</a>`
+      : role === 'admin' ? `<a class="back" href="/admin">&larr; ${esc(t('admin'))}</a>`
+      : `<a class="back" href="/orders">&larr; ${esc(t('orders'))}</a>`;
+    if (!rows.length) return layout(ctx, `${backLink}
+      <h1>${esc(t('tk_title'))}</h1><p class="empty">${esc(t('tk_empty'))}</p>`);
+    const list = rows.map(r => {
+      const who = role === 'buyer' ? esc(r.store_name)
+        : role === 'seller' ? esc(r.buyer_name)
+        : `${esc(r.store_name)} · ${esc(r.buyer_name)}`;
+      const subj = r.subject || tkCat(t, r.category);
+      return `<div class="tk-row">
+        <div>
+          <a class="tk-link" href="/tickets/${r.id}">#${r.id} · ${esc(subj)}</a>
+          <div class="tk-sub">${who}${r.order_id ? ' · ' + esc(t('order')) + ' #' + r.order_id : ''} · ${esc(tkCat(t, r.category))}</div>
+          <div class="tk-sub">${esc((r.last_msg || '').slice(0, 90))}</div>
+        </div>
+        <div class="tk-side">${tkBadge(ctx, r)}<span class="muted small">${esc((r.updated_at || '').slice(0, 16))}</span></div>
+      </div>`;
+    }).join('');
+    return layout(ctx, `${backLink}
+      <div class="panel-head"><div><h1>${esc(t('tk_title'))}</h1><p class="muted">${rows.length} ${esc(t('tk_count'))}</p></div></div>
+      <div class="tk-list" data-base="${base}">${list}</div>`);
+  },
+
+  // Tiket detayi (sohbet + yanit)
+  ticketDetail(ctx, { ticket, messages, viewerRole, meta }) {
+    const t = ctx.t;
+    const subj = ticket.subject || tkCat(t, ticket.category);
+    const roleName = (m) => m.author_role === 'admin'
+      ? `${esc(m.author_name)} · ${esc(t('tk_role_admin'))}`
+      : m.author_role === 'seller'
+        ? `${esc(m.author_name)} · ${esc(t('tk_role_seller'))}`
+        : `${esc(m.author_name)} · ${esc(t('tk_role_buyer'))}`;
+    const thread = messages.map(m => `
+      <div class="tk-msg ${m.author_role}">
+        <div class="who">${roleName(m)}</div>
+        <div class="body">${esc(m.body)}</div>
+        <div class="when">${esc((m.created_at || '').slice(0, 16))}</div>
+      </div>`).join('');
+    const isOpen = ticket.status === 'open';
+    const backLink = viewerRole === 'seller' ? `<a class="back" href="/seller/tickets">&larr; ${esc(t('tk_title'))}</a>`
+      : viewerRole === 'admin' ? `<a class="back" href="/admin/tickets">&larr; ${esc(t('tk_title'))}</a>`
+      : `<a class="back" href="/tickets">&larr; ${esc(t('tk_title'))}</a>`;
+    const adminNote = viewerRole === 'admin' ? `<div class="notice warn">${esc(t('tk_admin_note'))}</div>` : '';
+    // Kapat butonu ayri formda (ic ice form gecersiz HTML)
+    const replyBlock = isOpen ? `
+      <form action="/tickets/${ticket.id}/reply" method="post" class="tk-reply">
+        <textarea name="message" rows="3" maxlength="2000" placeholder="${esc(t('tk_reply_ph'))}" required></textarea>
+        <button class="btn btn-brand" type="submit" style="margin-top:8px">${esc(t('tk_send'))}</button>
+      </form>
+      <form action="/tickets/${ticket.id}/close" method="post" style="margin-top:8px">
+        <button class="btn btn-ghost" type="submit">${esc(t('tk_close'))}</button>
+      </form>` : `<div class="notice ok">${esc(t('tk_is_resolved'))}</div>`;
+    return layout(ctx, `${backLink}
+      <div class="panel-head"><div>
+        <h1>#${ticket.id} · ${esc(subj)}</h1>
+        <p class="muted small">${esc(tkCat(t, ticket.category))}${ticket.order_id ? ' · ' + esc(t('order')) + ' #' + ticket.order_id : ''} · \u{1F3EA} ${esc(meta.store_name)} · ${esc(meta.buyer_name)}</p>
+      </div><div>${tkBadge(ctx, ticket)}</div></div>
+      ${adminNote}
+      <div class="tk-thread">${thread}</div>
+      ${replyBlock}`);
   },
 
   notFound(ctx) {
