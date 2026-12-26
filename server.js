@@ -316,8 +316,21 @@ add('GET', '/', (ctx) => {
   };
   products.sort(sorters[sort]);
 
+  // --- Sponsorlu urun enjeksiyonu ( en uste, "Sponsorlu" rozetiyle) ---
+  expireAds();
+  let sponsored = activeSponsoredProducts(activeCat);
+  if (q) { const ql = q.toLowerCase(); sponsored = sponsored.filter(p => (p.name || '').toLowerCase().includes(ql)); }
+  if (sponsored.length) {
+    const spIds = new Set(sponsored.map(p => p.id));
+    products = products.filter(p => !spIds.has(p.id));   // organikte varsa cikar (tek sefer gosterim)
+    sponsored = sponsored.map(p => ({ ...p, _disp: H.convert(p.price_cents, p.currency, ctx.displayCur) }));
+    products = [...sponsored, ...products];
+  }
+  // --- Banner reklam (home veya aktif kategori) ---
+  const banner = activeCat ? activeBanner('category', activeCat) : activeBanner('home');
+
   // Ana sayfada title bos birakilir -> "Mooz · <slogan>" (SEO dostu)
-  ctx.send(pages.home(ctx, { products, activeCat, q, sort, instock, min: ctx.query.min || '', max: ctx.query.max || '' }));
+  ctx.send(pages.home(ctx, { products, activeCat, q, sort, instock, min: ctx.query.min || '', max: ctx.query.max || '', banner }));
 });
 
 add('GET', '/product/:id', (ctx) => {
@@ -860,6 +873,57 @@ add('POST', '/admin/invoices/:id/paid', (ctx) => {
   ctx.redirect('/admin/settlements');
 });
 
+// --- Admin reklam yonetimi (marketing yetkisi) ---
+add('GET', '/admin/ads', (ctx) => {
+  if (!requirePerm(ctx, 'marketing')) return;
+  expireAds();
+  const rows = db.prepare(`SELECT a.*, s.name AS store_name, p.name AS product_name FROM ads a
+    JOIN stores s ON s.id=a.store_id LEFT JOIN products p ON p.id=a.product_id
+    ORDER BY CASE a.status WHEN 'pending' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, a.id DESC`).all();
+  // Toplam onaylanan reklam geliri (active+ended)
+  const revenue = db.prepare("SELECT COALESCE(SUM(price_cents),0) AS c FROM ads WHERE status IN ('active','ended')").get().c;
+  ctx.title = ctx.t('adv_admin_title');
+  ctx.send(pages.adminAds(ctx, { rows, revenue, priceSponsored: adDayPrice('sponsored'), priceBanner: adDayPrice('banner') }));
+});
+
+// Slot gunluk fiyatlarini ayarla
+add('POST', '/admin/ads/prices', (ctx) => {
+  if (!requirePerm(ctx, 'marketing')) return;
+  const sp = Math.max(0, Math.round(parseFloat(String(ctx.body.sponsored || '').replace(',', '.')) * 100) || 0);
+  const bn = Math.max(0, Math.round(parseFloat(String(ctx.body.banner || '').replace(',', '.')) * 100) || 0);
+  setSetting('ad_price_sponsored_day', sp);
+  setSetting('ad_price_banner_day', bn);
+  ctx.flashMsg(ctx.t('adv_fl_prices_saved'));
+  ctx.redirect('/admin/ads');
+});
+
+// Reklami onayla -> aktif (starts_at=now, ends_at=now+gun). Ucret mahsupta borc.
+add('POST', '/admin/ads/:id/approve', (ctx) => {
+  if (!requirePerm(ctx, 'marketing')) return;
+  const ad = db.prepare('SELECT * FROM ads WHERE id=?').get(ctx.params.id);
+  if (!ad || ad.status !== 'pending') { ctx.flashMsg(ctx.t('adv_fl_notpending')); return ctx.redirect('/admin/ads'); }
+  db.prepare(`UPDATE ads SET status='active', starts_at=datetime('now'), ends_at=datetime('now','+'||?||' days') WHERE id=?`).run(ad.days, ad.id);
+  ctx.flashMsg(ctx.t('adv_fl_approved'));
+  ctx.redirect('/admin/ads');
+});
+
+// Reklami reddet
+add('POST', '/admin/ads/:id/reject', (ctx) => {
+  if (!requirePerm(ctx, 'marketing')) return;
+  const note = (ctx.body.note || '').toString().slice(0, 200);
+  db.prepare("UPDATE ads SET status='rejected', reject_note=? WHERE id=? AND status='pending'").run(note, ctx.params.id);
+  ctx.flashMsg(ctx.t('adv_fl_rejected'));
+  ctx.redirect('/admin/ads');
+});
+
+// Aktif reklami durdur (ended) — mahsupta ucret yine tahsil edilir
+add('POST', '/admin/ads/:id/stop', (ctx) => {
+  if (!requirePerm(ctx, 'marketing')) return;
+  db.prepare("UPDATE ads SET status='ended', ends_at=datetime('now') WHERE id=? AND status='active'").run(ctx.params.id);
+  ctx.flashMsg(ctx.t('adv_fl_stopped'));
+  ctx.redirect('/admin/ads');
+});
+
 // Satici: finans / ekstre (mahsuplasma + fatura + odeme gecmisi)
 add('GET', '/seller/finance', (ctx) => {
   if (!requireRole(ctx, 'seller')) return;
@@ -875,6 +939,128 @@ add('GET', '/seller/finance', (ctx) => {
   const payouts = db.prepare('SELECT * FROM payouts WHERE store_id=? ORDER BY id DESC LIMIT 50').all(sid);
   ctx.title = ctx.t('sf_title');
   ctx.send(pages.sellerFinance(ctx, { pendingNet: pend - pendRef, settlements, invoices, payouts, days: storeSettlementDays(ctx.myStore), allowed: allowedSettlementDays() }));
+});
+
+// =========================================================================
+//  REKLAMLAR (sponsorlu urun + banner) — Amazon "Sponsored Products" modeli
+// =========================================================================
+// Gunluk slot fiyati (cent). Admin panelden ayarlanir.
+function adDayPrice(type) {
+  const def = type === 'banner' ? '500' : '200'; // banner 5€/gun, sponsorlu 2€/gun
+  return parseInt(getSetting('ad_price_' + type + '_day', def), 10) || 0;
+}
+function clampDays(d) { const n = parseInt(d, 10) || 0; return Math.min(30, Math.max(1, n)); }
+
+// Suresi gecmis aktif reklamlari 'ended' yap (lazy; listeleme/panel acilisinda)
+function expireAds() {
+  db.prepare("UPDATE ads SET status='ended' WHERE status='active' AND ends_at IS NOT NULL AND ends_at < datetime('now')").run();
+}
+
+// Aktif sponsorlu urunler (vitrin enjeksiyonu). catSlug verilirse o kategoriyle sinirli.
+function activeSponsoredProducts(catSlug) {
+  const rows = db.prepare(`SELECT p.*, s.name AS store_name, s.slug AS store_slug, c.slug AS cat_slug,
+      (SELECT COUNT(*) FROM reviews WHERE product_id=p.id) AS rating_count,
+      (SELECT COALESCE(AVG(rating),0) FROM reviews WHERE product_id=p.id) AS rating_avg
+      FROM ads a JOIN products p ON p.id=a.product_id
+      JOIN stores s ON s.id=p.store_id AND s.status='active'
+      LEFT JOIN categories c ON c.id=p.category_id
+      WHERE a.type='sponsored' AND a.status='active'
+        AND a.starts_at<=datetime('now') AND a.ends_at>=datetime('now')
+      ORDER BY a.id DESC`).all();
+  const seen = new Set();
+  const out = [];
+  for (const p of rows) {
+    if (seen.has(p.id)) continue;            // ayni urun birden fazla kez sponsorsa bir kez
+    if (catSlug && p.cat_slug !== catSlug) continue;
+    seen.add(p.id); out.push({ ...p, _sponsored: true });
+  }
+  return out;
+}
+
+// Aktif banner (home veya category yerlesimine gore en yenisi)
+function activeBanner(placement, catSlug) {
+  if (placement === 'home') {
+    return db.prepare(`SELECT a.* FROM ads a JOIN stores s ON s.id=a.store_id AND s.status='active'
+      WHERE a.type='banner' AND a.status='active' AND a.placement='home'
+        AND a.starts_at<=datetime('now') AND a.ends_at>=datetime('now')
+      ORDER BY a.id DESC LIMIT 1`).get();
+  }
+  return db.prepare(`SELECT a.* FROM ads a JOIN stores s ON s.id=a.store_id AND s.status='active'
+    WHERE a.type='banner' AND a.status='active' AND a.placement='category'
+      AND (a.cat_slug='' OR a.cat_slug=?)
+      AND a.starts_at<=datetime('now') AND a.ends_at>=datetime('now')
+    ORDER BY a.id DESC LIMIT 1`).get(catSlug || '');
+}
+
+// Satici: reklamlarim
+add('GET', '/seller/ads', (ctx) => {
+  if (!requireRole(ctx, 'seller')) return;
+  if (!ctx.myStore) { ctx.flashMsg(ctx.t('fl_store_notfound')); return ctx.redirect('/seller'); }
+  expireAds();
+  const rows = db.prepare(`SELECT a.*, p.name AS product_name FROM ads a
+    LEFT JOIN products p ON p.id=a.product_id WHERE a.store_id=? ORDER BY a.id DESC`).all(ctx.myStore.id);
+  ctx.title = ctx.t('adv_title');
+  ctx.send(pages.sellerAds(ctx, { rows }));
+});
+
+// Satici: yeni reklam formu
+add('GET', '/seller/ads/new', (ctx) => {
+  if (!requireRole(ctx, 'seller')) return;
+  if (!ctx.myStore) { ctx.flashMsg(ctx.t('fl_store_notfound')); return ctx.redirect('/seller'); }
+  const products = db.prepare("SELECT id, name FROM products WHERE store_id=? ORDER BY name").all(ctx.myStore.id);
+  const cats = db.prepare('SELECT slug, name FROM categories ORDER BY name').all();
+  ctx.title = ctx.t('adv_new');
+  ctx.send(pages.sellerAdNew(ctx, {
+    products, cats,
+    priceSponsored: adDayPrice('sponsored'),
+    priceBanner: adDayPrice('banner'),
+  }));
+});
+
+// Satici: reklam olustur (multipart: banner gorseli)
+add('POST', '/seller/ads', (ctx) => {
+  if (!requireRole(ctx, 'seller')) return;
+  if (!ctx.myStore) { ctx.flashMsg(ctx.t('fl_store_notfound')); return ctx.redirect('/seller'); }
+  const b = ctx.body;
+  const type = b.type === 'banner' ? 'banner' : 'sponsored';
+  const days = clampDays(b.days);
+  const price = adDayPrice(type) * days;
+  if (type === 'sponsored') {
+    const prod = db.prepare('SELECT id FROM products WHERE id=? AND store_id=?').get(b.product_id, ctx.myStore.id);
+    if (!prod) { ctx.flashMsg(ctx.t('adv_fl_need_product')); return ctx.redirect('/seller/ads/new'); }
+    db.prepare(`INSERT INTO ads (store_id, type, product_id, days, price_cents, status) VALUES (?,?,?,?,?,'pending')`)
+      .run(ctx.myStore.id, type, prod.id, days, price);
+  } else {
+    const image = (b.file_ad_image || '').startsWith('data:image/') ? b.file_ad_image : '';
+    if (!image) { ctx.flashMsg(ctx.t('adv_fl_need_image')); return ctx.redirect('/seller/ads/new'); }
+    const rawTarget = String(b.target_url || '').trim().slice(0, 300);
+    let parsedTarget = null;
+    if (rawTarget) {
+      try { parsedTarget = new URL(rawTarget); } catch {}
+      if (!parsedTarget || !['http:', 'https:'].includes(parsedTarget.protocol)) {
+        ctx.flashMsg(ctx.t('adv_fl_bad_target'));
+        return ctx.redirect('/seller/ads/new');
+      }
+    }
+    const target = parsedTarget ? parsedTarget.href : '';
+    const placement = b.placement === 'category' ? 'category' : 'home';
+    const catSlug = placement === 'category' ? (b.cat_slug || '').trim().slice(0, 60) : '';
+    db.prepare(`INSERT INTO ads (store_id, type, placement, image, target_url, cat_slug, days, price_cents, status) VALUES (?,?,?,?,?,?,?,?,'pending')`)
+      .run(ctx.myStore.id, type, placement, image, target, catSlug, days, price);
+  }
+  ctx.flashMsg(ctx.t('adv_fl_created'));
+  ctx.redirect('/seller/ads');
+});
+
+// Satici: bekleyen reklami iptal et (sadece pending)
+add('POST', '/seller/ads/:id/cancel', (ctx) => {
+  if (!requireRole(ctx, 'seller')) return;
+  const ad = db.prepare('SELECT * FROM ads WHERE id=? AND store_id=?').get(ctx.params.id, ctx.myStore ? ctx.myStore.id : 0);
+  if (ad && ad.status === 'pending') {
+    db.prepare("UPDATE ads SET status='rejected', reject_note='cancelled by seller' WHERE id=?").run(ad.id);
+    ctx.flashMsg(ctx.t('adv_fl_cancelled'));
+  }
+  ctx.redirect('/seller/ads');
 });
 
 // --- Iadeler / geri odeme (finance yetkisi) ---
@@ -943,22 +1129,29 @@ function runSettlement(storeId) {
       AND so.order_id IN (SELECT id FROM orders WHERE status='odendi')`).all(storeId);
   const refunds = db.prepare(`SELECT id, refund_cents FROM returns
     WHERE store_id=? AND status='refunded' AND settled=0`).all(storeId);
-  if (!sos.length && !refunds.length) return { ok: false, empty: true };
+  // Onaylanmis, henuz tahsil edilmemis reklam ucretleri (active/ended) -> magaza borcu
+  const ads = db.prepare(`SELECT id, price_cents FROM ads
+    WHERE store_id=? AND status IN ('active','ended') AND settled=0`).all(storeId);
+  if (!sos.length && !refunds.length && !ads.length) return { ok: false, empty: true };
   let gross = 0, commission = 0;
   for (const so of sos) { gross += so.subtotal_cents; commission += so.commission_cents; }
   let refundsTot = 0;
   for (const r of refunds) refundsTot += r.refund_cents;
-  const net = (gross - commission) - refundsTot;
+  let adsTot = 0;
+  for (const a of ads) adsTot += a.price_cents;
+  const net = (gross - commission) - refundsTot - adsTot;
   const type = net >= 0 ? 'payout' : 'invoice';
   const periodStart = getSetting('settle_last_' + storeId, store.created_at);
   const now = db.prepare("SELECT datetime('now') AS t").get().t;
-  const info = db.prepare(`INSERT INTO settlements (store_id, period_start, period_end, gross_cents, commission_cents, refunds_cents, net_cents, type)
-    VALUES (?,?,?,?,?,?,?,?)`).run(storeId, periodStart, now, gross, commission, refundsTot, net, type);
+  const info = db.prepare(`INSERT INTO settlements (store_id, period_start, period_end, gross_cents, commission_cents, refunds_cents, ads_cents, net_cents, type)
+    VALUES (?,?,?,?,?,?,?,?,?)`).run(storeId, periodStart, now, gross, commission, refundsTot, adsTot, net, type);
   const sid = Number(info.lastInsertRowid);
   const mSo = db.prepare("UPDATE seller_orders SET payout_status='paid', settlement_id=? WHERE id=?");
   for (const so of sos) mSo.run(sid, so.id);
   const mR = db.prepare('UPDATE returns SET settled=1, settlement_id=? WHERE id=?');
   for (const r of refunds) mR.run(sid, r.id);
+  const mA = db.prepare('UPDATE ads SET settled=1, settlement_id=? WHERE id=?');
+  for (const a of ads) mA.run(sid, a.id);
   setSetting('settle_last_' + storeId, now);
   if (type === 'payout') {
     if (net > 0) db.prepare('INSERT INTO payouts (store_id, amount_cents, currency, note) VALUES (?,?,?,?)').run(storeId, net, 'EUR', 'settlement #' + sid);
@@ -966,7 +1159,7 @@ function runSettlement(storeId) {
     const inv = db.prepare("INSERT INTO invoices (store_id, settlement_id, amount_cents, currency, status) VALUES (?,?,?,?,'open')").run(storeId, sid, -net, 'EUR');
     sendInvoiceEmail(Number(inv.lastInsertRowid));
   }
-  return { ok: true, type, net, settlementId: sid, gross, commission, refunds: refundsTot };
+  return { ok: true, type, net, settlementId: sid, gross, commission, refunds: refundsTot, ads: adsTot };
 }
 
 // ---- Ortak geri odeme (refund) islemi: hem admin hem satici-auto yolu kullanir ----

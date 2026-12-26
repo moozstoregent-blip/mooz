@@ -231,6 +231,28 @@ db.exec(`
     created_at    TEXT NOT NULL DEFAULT (datetime('now')),
     paid_at       TEXT
   );
+
+  -- Reklamlar: sponsorlu urun + banner (Amazon "Sponsored Products" modeli)
+  CREATE TABLE IF NOT EXISTS ads (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    store_id      INTEGER NOT NULL REFERENCES stores(id),
+    type          TEXT NOT NULL DEFAULT 'sponsored',  -- sponsored | banner
+    product_id    INTEGER REFERENCES products(id),    -- sponsored icin
+    placement     TEXT NOT NULL DEFAULT 'home',       -- home | category (banner), sponsored otomatik
+    image         TEXT DEFAULT '',                    -- banner gorseli (data URI)
+    target_url    TEXT DEFAULT '',                    -- banner hedef linki
+    cat_slug      TEXT DEFAULT '',                    -- banner kategori hedefi (bos=tum)
+    days          INTEGER NOT NULL DEFAULT 1,
+    price_cents   INTEGER NOT NULL DEFAULT 0,         -- toplam ucret (gun x gunluk)
+    currency      TEXT NOT NULL DEFAULT 'EUR',
+    starts_at     TEXT,                               -- onayda set edilir
+    ends_at       TEXT,
+    status        TEXT NOT NULL DEFAULT 'pending',    -- pending | active | rejected | ended
+    reject_note   TEXT DEFAULT '',
+    settled       INTEGER NOT NULL DEFAULT 0,         -- mahsuplasmada borc sayildi mi
+    settlement_id INTEGER,
+    created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+  );
 `);
 
 // Odeme saglayici satirlarini garanti et (keyler bos; admin panelden girilir)
@@ -312,6 +334,7 @@ ensureColumn('returns', 'settled', 'INTEGER DEFAULT 0');       // mahsuplasmada 
 ensureColumn('returns', 'settlement_id', 'INTEGER');           // hangi mahsuplasmada
 ensureColumn('seller_orders', 'settlement_id', 'INTEGER');     // hangi mahsuplasmada kapatildi
 ensureColumn('stores', 'settlement_days', "TEXT DEFAULT ''");  // magazanin sectigi kapatma gunleri (CSV, bos=tum izinli gunler)
+ensureColumn('settlements', 'ads_cents', 'INTEGER DEFAULT 0'); // donemde tahsil edilen reklam ucreti
 // Satici KYC / isletme bilgileri
 ensureColumn('stores', 'company_name', "TEXT DEFAULT ''");
 ensureColumn('stores', 'kbo', "TEXT DEFAULT ''");          // ondernemingsnummer

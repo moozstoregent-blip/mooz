@@ -133,7 +133,8 @@ function favBtn(ctx, pid, cls) {
 function productCard(ctx, p, showSeller) {
   const rating = (p.rating_count !== undefined)
     ? `<div class="card-rating">${stars(ctx, p.rating_avg || 0, p.rating_count)}</div>` : '';
-  return `<div class="card">
+  return `<div class="card${p._sponsored ? ' sponsored' : ''}">
+    ${p._sponsored ? `<span class="spons-tag">${esc(ctx.t('adv_sponsored'))}</span>` : ''}
     <a href="/product/${p.id}" class="thumb">${thumb(p)}${showSeller ? `<span class="seller-tag">\u{1F3EA} ${esc(p.store_name)}</span>` : ''}</a>
     ${favBtn(ctx, p.id, 'on-card')}
     <div class="cbody">
@@ -235,8 +236,10 @@ function salesChartCard(ctx, series, title) {
 }
 
 const pages = {
-  home(ctx, { products, activeCat, q, sort, instock, min, max }) {
+  home(ctx, { products, activeCat, q, sort, instock, min, max, banner }) {
     const t = ctx.t;
+    const bannerHtml = banner ? `<a class="ad-banner" href="${esc(banner.target_url || '#')}"${banner.target_url ? ' target="_blank" rel="nofollow noopener"' : ''}>
+        <img src="${esc(banner.image)}" alt="reclame" loading="lazy"><span class="ad-banner-tag">${esc(t('adv_sponsored'))}</span></a>` : '';
     const hero = (!q && !activeCat) ? `
       <section class="hero">
         <div><h1>${esc(t('hero1'))}<br>${esc(t('hero2'))}</h1>
@@ -292,6 +295,7 @@ const pages = {
         ${ctx.categories.map(c => `<a class="cat-tile" href="/?cat=${esc(c.slug)}"><span class="ct-emoji">${catEmoji[c.slug] || '\u{1F6CD}️'}</span>${esc(c.name)}</a>`).join('')}
       </div>` : ''}` : '';
     return layout(ctx, `${hero}
+      ${bannerHtml}
       ${extras}
       <div class="sect-h"><h2>${heading}</h2><span class="muted">${products.length} ${esc(t('n_products'))}</span></div>
       ${filterBar}
@@ -518,6 +522,7 @@ const pages = {
         <a class="btn btn-ghost nav-badge-wrap" href="/seller/tickets">${esc(t('tk_nav'))}${ctx.openTickets ? `<span class="nav-badge">${ctx.openTickets}</span>` : ''}</a>
         <a class="btn btn-ghost nav-badge-wrap" href="/seller/returns">${esc(t('rt_nav'))}${ctx.openReturns ? `<span class="nav-badge">${ctx.openReturns}</span>` : ''}</a>
         <a class="btn btn-ghost" href="/seller/finance">${esc(t('sf_nav'))}</a>
+        <a class="btn btn-ghost" href="/seller/ads">${esc(t('adv_nav'))}</a>
         ${store.status === 'active' ? `<a class="btn btn-ghost" href="/store/${esc(store.slug)}">${esc(t('sp_view_store'))}</a>` : ''}
       </div>
       <div class="auth-card" style="max-width:none;margin:18px 0 0">
@@ -613,6 +618,7 @@ const pages = {
     const navLinks = [];
     if (ctx.hasPerm('staff')) navLinks.push(`<a class="btn btn-light" href="/admin/staff">${esc(t('ad_nav_staff'))}</a>`);
     if (ctx.hasPerm('marketing')) navLinks.push(`<a class="btn btn-light" href="/admin/coupons">${esc(t('ad_nav_coupons'))}</a>`);
+    if (ctx.hasPerm('marketing')) navLinks.push(`<a class="btn btn-light" href="/admin/ads">${esc(t('adv_admin_nav'))}</a>`);
     if (ctx.hasPerm('finance')) navLinks.push(`<a class="btn btn-light" href="/admin/payments">${esc(t('pay_nav'))}</a>`);
     if (ctx.hasPerm('finance')) navLinks.push(`<a class="btn btn-light" href="/admin/payouts">${esc(t('po_nav'))}</a>`);
     if (ctx.hasPerm('finance')) navLinks.push(`<a class="btn btn-light" href="/admin/settlements">${esc(t('st_nav'))}</a>`);
@@ -863,7 +869,7 @@ const pages = {
     const setRows = settlements.length ? settlements.map(s => `<tr>
       <td class="small">${esc((s.period_end || '').slice(0, 16))}</td>
       <td>${esc(s.store_name)}</td>
-      <td class="small muted">${money(s.gross_cents, 'EUR')} − ${money(s.commission_cents, 'EUR')} − ${money(s.refunds_cents, 'EUR')}</td>
+      <td class="small muted">${money(s.gross_cents, 'EUR')} − ${money(s.commission_cents, 'EUR')} − ${money(s.refunds_cents, 'EUR')}${s.ads_cents ? ' − ' + money(s.ads_cents, 'EUR') + ' (rekl.)' : ''}</td>
       <td><strong class="${s.net_cents < 0 ? 'neg' : ''}">${money(s.net_cents, 'EUR')}</strong></td>
       <td>${s.type === 'payout' ? `<span class="badge ok">${esc(t('st_payout'))}</span>` : `<span class="badge warn">${esc(t('st_invoice'))}</span>`}</td></tr>`).join('')
       : `<tr><td colspan="5" class="muted">${esc(t('st_none'))}</td></tr>`;
@@ -914,7 +920,7 @@ const pages = {
     const back = `<a class="back" href="/seller">&larr; ${esc(t('seller_panel'))}</a>`;
     const setRows = settlements.length ? settlements.map(s => `<tr>
       <td class="small">${esc((s.period_end || '').slice(0, 16))}</td>
-      <td class="small muted">${money(s.gross_cents, 'EUR')} − ${money(s.commission_cents, 'EUR')} − ${money(s.refunds_cents, 'EUR')}</td>
+      <td class="small muted">${money(s.gross_cents, 'EUR')} − ${money(s.commission_cents, 'EUR')} − ${money(s.refunds_cents, 'EUR')}${s.ads_cents ? ' − ' + money(s.ads_cents, 'EUR') + ' (rekl.)' : ''}</td>
       <td><strong class="${s.net_cents < 0 ? 'neg' : ''}">${money(s.net_cents, 'EUR')}</strong></td>
       <td>${s.type === 'payout' ? `<span class="badge ok">${esc(t('st_payout'))}</span>` : `<span class="badge warn">${esc(t('st_invoice'))}</span>`}</td></tr>`).join('')
       : `<tr><td colspan="4" class="muted">${esc(t('st_none'))}</td></tr>`;
@@ -952,6 +958,146 @@ const pages = {
       <div class="table-wrap"><table class="ptable">
         <thead><tr><th>${esc(t('po_th_date'))}</th><th>${esc(t('po_th_amount'))}</th><th>${esc(t('po_th_note'))}</th></tr></thead>
         <tbody>${payRows}</tbody></table></div>`);
+  },
+
+  // ===== REKLAMLAR =====
+  adBadge(ctx, st) {
+    const t = ctx.t;
+    const map = { pending: ['warn', 'ad_st_pending'], active: ['ok', 'ad_st_active'], rejected: ['off', 'ad_st_rejected'], ended: ['info', 'ad_st_ended'] };
+    const m = map[st] || map.pending;
+    return `<span class="badge ${m[0]}">${esc(t(m[1]))}</span>`;
+  },
+
+  // Satici: reklamlarim
+  sellerAds(ctx, { rows }) {
+    const t = ctx.t;
+    const back = `<a class="back" href="/seller">&larr; ${esc(t('seller_panel'))}</a>`;
+    const body = rows.length ? rows.map(a => `<tr>
+      <td>${a.type === 'banner' ? '\u{1F5BC}\u{FE0F} ' + esc(t('adv_type_banner')) : '\u2B50 ' + esc(t('adv_type_sponsored'))}</td>
+      <td>${a.type === 'banner'
+        ? (a.image ? `<img src="${esc(a.image)}" alt="" style="height:34px;border-radius:6px">` : '—') + (a.placement === 'category' && a.cat_slug ? ` <span class="muted small">(${esc(a.cat_slug)})</span>` : '')
+        : esc(a.product_name || '—')}</td>
+      <td class="small">${a.days} ${esc(t('adv_days'))}</td>
+      <td><strong>${money(a.price_cents, a.currency)}</strong></td>
+      <td>${pages.adBadge(ctx, a.status)}${a.status === 'rejected' && a.reject_note ? `<br><span class="muted small">${esc(a.reject_note)}</span>` : ''}
+        ${a.starts_at ? `<br><span class="muted small">${esc((a.starts_at || '').slice(0, 10))} → ${esc((a.ends_at || '').slice(0, 10))}</span>` : ''}</td>
+      <td class="actions">${a.status === 'pending'
+        ? `<form action="/seller/ads/${a.id}/cancel" method="post" onsubmit="return confirm('${esc(t('adv_confirm_cancel'))}')"><button class="link-danger" type="submit">${esc(t('adv_cancel'))}</button></form>`
+        : ''}</td></tr>`).join('')
+      : `<tr><td colspan="6" class="muted">${esc(t('adv_none'))}</td></tr>`;
+    return layout(ctx, `
+      ${back}
+      <div class="panel-head seller"><div><h1>${esc(t('adv_title'))}</h1><p class="muted">${esc(t('adv_sub'))}</p></div>
+        <a class="btn btn-brand" href="/seller/ads/new">+ ${esc(t('adv_new'))}</a></div>
+      <div class="notice">${esc(t('adv_info_seller'))}</div>
+      <div class="table-wrap"><table class="ptable">
+        <thead><tr><th>${esc(t('adv_col_type'))}</th><th>${esc(t('adv_col_subject'))}</th><th>${esc(t('adv_col_dur'))}</th><th>${esc(t('po_th_amount'))}</th><th>${esc(t('st_status'))}</th><th></th></tr></thead>
+        <tbody>${body}</tbody></table></div>`);
+  },
+
+  // Satici: yeni reklam formu
+  sellerAdNew(ctx, { products, cats, priceSponsored, priceBanner }) {
+    const t = ctx.t;
+    const back = `<a class="back" href="/seller/ads">&larr; ${esc(t('adv_title'))}</a>`;
+    const prodOpts = products.length
+      ? products.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('')
+      : '';
+    const catOpts = cats.map(c => `<option value="${esc(c.slug)}">${esc(c.name)}</option>`).join('');
+    return layout(ctx, `
+      ${back}
+      <div class="panel-head seller"><div><h1>${esc(t('adv_new'))}</h1><p class="muted">${esc(t('adv_new_sub'))}</p></div></div>
+      <div class="auth-card" style="max-width:none">
+        <form action="/seller/ads" method="post" enctype="multipart/form-data" id="adform">
+          <label>${esc(t('adv_type'))}</label>
+          <div class="ad-type-row">
+            <label class="ad-type-opt"><input type="radio" name="type" value="sponsored" checked onchange="adToggle()"> \u2B50 ${esc(t('adv_type_sponsored'))} <span class="muted small">— ${money(priceSponsored, 'EUR')}/${esc(t('adv_day'))}</span></label>
+            <label class="ad-type-opt"><input type="radio" name="type" value="banner" onchange="adToggle()"> \u{1F5BC}\u{FE0F} ${esc(t('adv_type_banner'))} <span class="muted small">— ${money(priceBanner, 'EUR')}/${esc(t('adv_day'))}</span></label>
+          </div>
+
+          <div id="ad-sponsored">
+            <label>${esc(t('adv_pick_product'))}</label>
+            ${products.length ? `<select name="product_id">${prodOpts}</select>`
+              : `<p class="muted">${esc(t('adv_no_products'))} <a href="/seller/products/new">${esc(t('adv_add_product'))} &rarr;</a></p>`}
+          </div>
+
+          <div id="ad-banner" style="display:none">
+            <label>${esc(t('adv_image'))}</label>
+            <input type="file" name="ad_image" accept="image/*">
+            <p class="muted small">${esc(t('adv_image_hint'))}</p>
+            <label>${esc(t('adv_target'))}</label>
+            <input type="url" name="target_url" placeholder="https://...">
+            <label>${esc(t('adv_placement'))}</label>
+            <select name="placement" onchange="adCatToggle()" id="ad-placement">
+              <option value="home">${esc(t('adv_place_home'))}</option>
+              <option value="category">${esc(t('adv_place_cat'))}</option>
+            </select>
+            <div id="ad-cat" style="display:none">
+              <label>${esc(t('adv_category'))}</label>
+              <select name="cat_slug">${catOpts}</select>
+            </div>
+          </div>
+
+          <label style="margin-top:12px">${esc(t('adv_duration'))}</label>
+          <input type="number" name="days" id="ad-days" value="7" min="1" max="30" step="1" oninput="adCalc()" style="max-width:140px">
+          <p class="ad-total">${esc(t('adv_total'))}: <strong id="ad-total-v">—</strong></p>
+
+          <button class="btn btn-brand" type="submit" style="margin-top:10px">${esc(t('adv_submit'))}</button>
+          <p class="muted small" style="margin-top:6px">${esc(t('adv_submit_note'))}</p>
+        </form>
+      </div>
+      <script>
+        var AD_SP=${priceSponsored}, AD_BN=${priceBanner};
+        function adToggle(){var b=document.querySelector('input[name=type]:checked').value==='banner';
+          document.getElementById('ad-banner').style.display=b?'block':'none';
+          document.getElementById('ad-sponsored').style.display=b?'none':'block';adCalc();}
+        function adCatToggle(){document.getElementById('ad-cat').style.display=document.getElementById('ad-placement').value==='category'?'block':'none';}
+        function adCalc(){var b=document.querySelector('input[name=type]:checked').value==='banner';
+          var d=parseInt(document.getElementById('ad-days').value)||0;var c=(b?AD_BN:AD_SP)*d;
+          document.getElementById('ad-total-v').textContent=(c/100).toFixed(2)+' €';}
+        adCalc();
+      </script>`);
+  },
+
+  // Admin: reklam yonetimi
+  adminAds(ctx, { rows, revenue, priceSponsored, priceBanner }) {
+    const t = ctx.t;
+    const body = rows.length ? rows.map(a => `<tr>
+      <td><strong>${esc(a.store_name)}</strong></td>
+      <td>${a.type === 'banner' ? '\u{1F5BC}\u{FE0F} ' + esc(t('adv_type_banner')) : '\u2B50 ' + esc(t('adv_type_sponsored'))}</td>
+      <td>${a.type === 'banner'
+        ? (a.image ? `<img src="${esc(a.image)}" alt="" style="height:38px;border-radius:6px">` : '—') + (a.cat_slug ? ` <span class="muted small">(${esc(a.cat_slug)})</span>` : '')
+        : esc(a.product_name || '—')}</td>
+      <td class="small">${a.days} ${esc(t('adv_days'))}</td>
+      <td><strong>${money(a.price_cents, a.currency)}</strong></td>
+      <td>${pages.adBadge(ctx, a.status)}${a.starts_at ? `<br><span class="muted small">${esc((a.starts_at || '').slice(0, 10))} → ${esc((a.ends_at || '').slice(0, 10))}</span>` : ''}</td>
+      <td class="actions">${a.status === 'pending'
+        ? `<form action="/admin/ads/${a.id}/approve" method="post" style="display:inline"><button class="btn btn-brand" type="submit">${esc(t('adv_approve'))}</button></form>
+           <form action="/admin/ads/${a.id}/reject" method="post" style="display:inline" onsubmit="return confirm('${esc(t('adv_confirm_reject'))}')"><input type="hidden" name="note" value="icerik"><button class="link-danger" type="submit">${esc(t('adv_reject'))}</button></form>`
+        : a.status === 'active'
+        ? `<form action="/admin/ads/${a.id}/stop" method="post" onsubmit="return confirm('${esc(t('adv_confirm_stop'))}')"><button class="link-danger" type="submit">${esc(t('adv_stop'))}</button></form>`
+        : ''}</td></tr>`).join('')
+      : `<tr><td colspan="7" class="muted">${esc(t('adv_none'))}</td></tr>`;
+    return layout(ctx, `
+      <div class="panel-head admin"><div><h1>${esc(t('adv_admin_title'))}</h1><p class="muted">${esc(t('adv_admin_sub'))}</p></div>
+        <a class="btn btn-light" href="/admin">&larr; ${esc(t('st_back'))}</a></div>
+      <div class="stat-row">
+        <div class="stat-box"><div class="stat-k">${esc(t('adv_revenue'))}</div><div class="stat-v">${money(revenue, 'EUR')}</div></div>
+      </div>
+      <div class="auth-card" style="max-width:none">
+        <h3>${esc(t('adv_prices_title'))}</h3>
+        <p class="muted small">${esc(t('adv_prices_desc'))}</p>
+        <form action="/admin/ads/prices" method="post" class="ad-price-form">
+          <div><label>${esc(t('adv_type_sponsored'))} (€/${esc(t('adv_day'))})</label>
+            <input type="number" name="sponsored" value="${(priceSponsored / 100).toFixed(2)}" min="0" step="0.01"></div>
+          <div><label>${esc(t('adv_type_banner'))} (€/${esc(t('adv_day'))})</label>
+            <input type="number" name="banner" value="${(priceBanner / 100).toFixed(2)}" min="0" step="0.01"></div>
+          <button class="btn btn-brand" type="submit">${esc(t('save'))}</button>
+        </form>
+      </div>
+      <div class="sect-h"><h2>${esc(t('adv_all'))}</h2></div>
+      <div class="table-wrap"><table class="ptable">
+        <thead><tr><th>${esc(t('th_store'))}</th><th>${esc(t('adv_col_type'))}</th><th>${esc(t('adv_col_subject'))}</th><th>${esc(t('adv_col_dur'))}</th><th>${esc(t('po_th_amount'))}</th><th>${esc(t('st_status'))}</th><th>${esc(t('th_action'))}</th></tr></thead>
+        <tbody>${body}</tbody></table></div>`);
   },
 
   // Iade yonetimi (finance). Magaza-odakli akis: admin hakem + para (son onay).
