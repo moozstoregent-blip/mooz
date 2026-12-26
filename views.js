@@ -36,7 +36,7 @@ function layout(ctx, body) {
       <a class="btn btn-ghost" href="/orders">${esc(t('orders'))}</a>
       ${user.role === 'buyer' ? `<a class="btn btn-ghost" href="/tickets">${esc(t('tk_nav'))}</a>` : ''}
       <a class="btn btn-brand" href="/cart">${esc(t('cart'))}${ctx.cartCount ? ' (' + ctx.cartCount + ')' : ''}</a>
-      ${user.role === 'seller' ? `<a class="btn btn-ghost nav-badge-wrap" href="/seller">${esc(t('seller_panel'))}${(ctx.newOrders + (ctx.openTickets || 0)) ? `<span class="nav-badge">${ctx.newOrders + (ctx.openTickets || 0)}</span>` : ''}</a>` : ''}
+      ${user.role === 'seller' ? `<a class="btn btn-ghost nav-badge-wrap" href="/seller">${esc(t('seller_panel'))}${(ctx.newOrders + (ctx.openTickets || 0) + (ctx.openReturns || 0)) ? `<span class="nav-badge">${ctx.newOrders + (ctx.openTickets || 0) + (ctx.openReturns || 0)}</span>` : ''}</a>` : ''}
       ${user.role === 'admin' ? `<a class="btn btn-ghost" href="/admin">${esc(t('admin'))}</a>` : ''}
       <span class="hi">${esc(user.name)}</span>
       <form action="/logout" method="post" style="display:inline"><button class="btn btn-ghost" type="submit">${esc(t('logout'))}</button></form>`;
@@ -173,6 +173,21 @@ function tkBadge(ctx, r) {
   if (Number(r.is_late)) return `<span class="badge off">${esc(t('tk_st_late'))}</span>`;
   if (r.last_role !== 'seller') return `<span class="badge warn">${esc(t('tk_st_waiting'))}</span>`;
   return `<span class="badge info">${esc(t('tk_st_answered'))}</span>`;
+}
+
+// Iade durumu rozeti (tum roller icin ortak)
+function rtBadge(ctx, st) {
+  const t = ctx.t;
+  const map = {
+    requested: ['warn', 'rt_st_requested'],
+    accepted: ['info', 'rt_st_accepted'],
+    approved: ['info', 'rt_st_approved'],
+    refunded: ['ok', 'rt_st_refunded'],
+    rejected: ['off', 'rt_st_rejected'],
+    disputed: ['off', 'rt_st_disputed'],
+  };
+  const m = map[st] || map.requested;
+  return `<span class="badge ${m[0]}">${esc(t(m[1]))}</span>`;
 }
 
 // Odeme saglayici/yontem etiketi
@@ -501,6 +516,7 @@ const pages = {
         <a class="btn btn-ghost" href="/seller/products">${esc(t('sp_manage_products'))}</a>
         <a class="btn btn-ghost nav-badge-wrap" href="/seller/orders">${esc(t('sp_incoming'))}${ctx.newOrders ? `<span class="nav-badge">${ctx.newOrders}</span>` : ''}</a>
         <a class="btn btn-ghost nav-badge-wrap" href="/seller/tickets">${esc(t('tk_nav'))}${ctx.openTickets ? `<span class="nav-badge">${ctx.openTickets}</span>` : ''}</a>
+        <a class="btn btn-ghost nav-badge-wrap" href="/seller/returns">${esc(t('rt_nav'))}${ctx.openReturns ? `<span class="nav-badge">${ctx.openReturns}</span>` : ''}</a>
         ${store.status === 'active' ? `<a class="btn btn-ghost" href="/store/${esc(store.slug)}">${esc(t('sp_view_store'))}</a>` : ''}
       </div>
       <div class="auth-card" style="max-width:none;margin:18px 0 0">
@@ -829,42 +845,109 @@ const pages = {
         <tbody>${histRows}</tbody></table></div>`);
   },
 
-  // Iade yonetimi (finance). Talepler ustte; gecmis altta.
-  adminReturns(ctx, { rows }) {
+  // Iade yonetimi (finance). Magaza-odakli akis: admin hakem + para (son onay).
+  adminReturns(ctx, { rows, autoRefund }) {
     const t = ctx.t;
-    const stBadge = (st) => st === 'refunded' ? `<span class="badge ok">${esc(t('rt_st_refunded'))}</span>`
-      : st === 'rejected' ? `<span class="badge off">${esc(t('rt_st_rejected'))}</span>`
-      : `<span class="badge warn">${esc(t('rt_st_requested'))}</span>`;
     const body = rows.length ? rows.map(r => {
       const amount = money(r.subtotal_cents, r.so_currency);
       const provLabel = (r.payment_method === 'mollie' || r.payment_method === 'stripe')
         ? (payment.PROVIDERS[r.payment_method] ? payment.PROVIDERS[r.payment_method].label : r.payment_method)
         : t('rt_manual_src');
       const fullAmt = (r.subtotal_cents / 100).toFixed(2);
-      const actions = r.status === 'requested' ? `
+      // 'approved' = satici saglam teslim aldi, admin son odemeyi onaylar; 'requested' = admin dogrudan mudahale
+      const canRefund = r.status === 'approved' || r.status === 'requested';
+      const canReject = ['requested', 'approved', 'disputed'].includes(r.status);
+      let actions = '';
+      if (canRefund) actions += `
         <form action="/admin/returns/${r.id}/refund" method="post" onsubmit="return confirm('${esc(t('rt_confirm_refund'))}')" class="ret-form">
           <input type="number" name="amount" value="${fullAmt}" min="0.01" max="${fullAmt}" step="0.01" class="po-note" title="${esc(t('rt_amount_hint'))}" style="width:90px">
           <button class="btn btn-brand" type="submit">${esc(t('rt_refund_btn'))}</button>
-        </form>
+        </form>`;
+      if (canReject) actions += `
         <form action="/admin/returns/${r.id}/reject" method="post" onsubmit="return confirm('${esc(t('rt_confirm_reject'))}')" class="ret-form">
           <button class="btn btn-light" type="submit">${esc(t('rt_reject_btn'))}</button>
-        </form>` : `<span class="muted small">${r.refund_ref ? esc(t('rt_ref')) + ': ' + esc(r.refund_ref) : ''}${r.admin_note ? ' · ' + esc(r.admin_note) : ''}</span>`;
+        </form>`;
+      if (!actions) actions = `<span class="muted small">${r.refund_ref ? esc(t('rt_ref')) + ': ' + esc(r.refund_ref) : ''}${r.admin_note ? ' · ' + esc(r.admin_note) : ''}</span>`;
+      if (r.ticket_id) actions += `<a class="btn btn-ghost small" href="/tickets/${r.ticket_id}">${esc(t('rt_view_ticket'))}</a>`;
+      const notes = [r.reason ? esc(r.reason) : '', r.seller_note ? '<span class="muted small">\u{1F3EA} ' + esc(r.seller_note) + '</span>' : ''].filter(Boolean).join('<br>');
       return `<tr>
         <td class="small">${esc((r.created_at || '').slice(0, 16))}<br>#${r.order_id}</td>
         <td>${esc(r.store_name)}<br><span class="muted small">${esc(r.buyer_email)}</span></td>
         <td><strong>${amount}</strong><br><span class="muted small">${esc(provLabel)}</span></td>
-        <td class="small">${esc(r.reason || '-')}</td>
-        <td>${stBadge(r.status)}</td>
+        <td class="small">${notes || '-'}</td>
+        <td>${rtBadge(ctx, r.status)}</td>
         <td class="actions">${actions}</td></tr>`;
     }).join('') : `<tr><td colspan="6" class="muted">${esc(t('rt_none'))}</td></tr>`;
+
+    const toggle = `
+      <div class="notice ${autoRefund ? 'ok' : ''}">
+        <strong>${esc(t('rt_auto_title'))}:</strong> ${autoRefund ? esc(t('rt_auto_on')) : esc(t('rt_auto_off'))} — ${esc(t('rt_auto_desc'))}
+        <form action="/admin/returns/auto-refund" method="post" style="display:inline;margin-left:8px">
+          <input type="hidden" name="enabled" value="${autoRefund ? '0' : '1'}">
+          <button class="btn ${autoRefund ? 'btn-light' : 'btn-brand'} small" type="submit">${autoRefund ? esc(t('rt_auto_turn_off')) : esc(t('rt_auto_turn_on'))}</button>
+        </form>
+      </div>`;
 
     return layout(ctx, `
       <div class="panel-head admin"><div><h1>${esc(t('rt_title'))}</h1><p class="muted">${esc(t('rt_sub'))}</p></div>
         <a class="btn btn-light" href="/admin">&larr; ${esc(t('st_back'))}</a></div>
+      ${toggle}
       <div class="notice">${esc(t('rt_info'))}</div>
       <div class="table-wrap"><table class="ptable">
         <thead><tr><th>${esc(t('po_th_date'))}</th><th>${esc(t('th_store'))} / ${esc(t('th_owner'))}</th><th>${esc(t('po_th_amount'))}</th><th>${esc(t('rt_reason'))}</th><th>${esc(t('status'))}</th><th>${esc(t('th_action'))}</th></tr></thead>
         <tbody>${body}</tbody></table></div>`);
+  },
+
+  // Satici: magazaya gelen iade talepleri (kabul/ret/inceleme)
+  sellerReturns(ctx, { rows, autoRefund }) {
+    const t = ctx.t;
+    const back = `<a class="back" href="/seller">&larr; ${esc(t('seller_panel'))}</a>`;
+    if (!rows.length) return layout(ctx, `${back}<h1>${esc(t('rt_title'))}</h1><p class="empty">${esc(t('rt_seller_empty'))}</p>`);
+    const cards = rows.map(r => {
+      const amount = money(r.subtotal_cents, r.so_currency);
+      let actions = '';
+      if (r.status === 'requested') {
+        actions = `
+          <form action="/seller/returns/${r.id}/accept" method="post" class="rt-seller-form">
+            <div class="muted small">${esc(t('rt_accept_hint'))}</div>
+            <input name="return_address" placeholder="${esc(t('rt_return_addr_ph'))}" maxlength="300" required>
+            <div class="rt-row">
+              <input name="return_carrier" placeholder="${esc(t('rt_carrier_ph'))}" maxlength="60">
+              <input name="return_tracking" placeholder="${esc(t('rt_tracking_ph'))}" maxlength="100">
+            </div>
+            <button class="btn btn-brand" type="submit">${esc(t('rt_accept_btn'))}</button>
+          </form>
+          <form action="/seller/returns/${r.id}/reject" method="post" class="rt-seller-form" onsubmit="return confirm('${esc(t('rt_confirm_reject'))}')">
+            <input name="seller_note" placeholder="${esc(t('rt_reject_reason_ph'))}" maxlength="300" required>
+            <button class="btn btn-light" type="submit">${esc(t('rt_reject_btn'))}</button>
+          </form>
+          <p class="muted small">${esc(t('rt_eu_note'))}</p>`;
+      } else if (r.status === 'accepted') {
+        actions = `
+          <div class="sum-line small"><span>${esc(t('rt_return_addr'))}</span><span>${esc(r.return_address || '-')}</span></div>
+          ${r.return_tracking ? `<div class="sum-line small"><span>${esc(t('cargo'))}</span><span>${esc(r.return_carrier || '')} ${esc(r.return_tracking)}</span></div>` : ''}
+          <div class="muted small">${esc(t('rt_inspect_hint'))}</div>
+          <form action="/seller/returns/${r.id}/intact" method="post" style="display:inline" onsubmit="return confirm('${esc(autoRefund ? t('rt_confirm_intact_auto') : t('rt_confirm_intact'))}')">
+            <button class="btn btn-brand" type="submit">${esc(t('rt_intact_btn'))}</button>
+          </form>
+          <form action="/seller/returns/${r.id}/damaged" method="post" class="rt-seller-form">
+            <input name="seller_note" placeholder="${esc(t('rt_damaged_reason_ph'))}" maxlength="500" required>
+            <button class="btn btn-light" type="submit">${esc(t('rt_damaged_btn'))}</button>
+          </form>`;
+      } else {
+        actions = `<span class="muted small">${r.seller_note ? esc(r.seller_note) : ''}${r.refund_cents ? ' · ' + esc(t('rt_st_refunded')) + ' ' + money(r.refund_cents, r.so_currency) : ''}</span>
+          ${r.ticket_id ? `<a class="btn btn-ghost small" href="/tickets/${r.ticket_id}">${esc(t('rt_view_ticket'))}</a>` : ''}`;
+      }
+      return `<div class="order-seller">
+        <div class="os-head"><strong>#${r.order_id}</strong> · ${esc(r.buyer_name)} · <strong>${amount}</strong> ${rtBadge(ctx, r.status)}</div>
+        ${r.reason ? `<div class="sum-line small"><span>${esc(t('rt_reason'))}</span><span>${esc(r.reason)}</span></div>` : ''}
+        <div class="rt-actions">${actions}</div>
+      </div>`;
+    }).join('');
+    return layout(ctx, `${back}
+      <div class="panel-head seller"><div><h1>${esc(t('rt_title'))}</h1><p class="muted">${esc(t('rt_seller_sub'))}</p></div></div>
+      <div class="notice ${autoRefund ? 'ok' : ''}">${esc(autoRefund ? t('rt_auto_seller_on') : t('rt_auto_seller_off'))}</div>
+      ${cards}`);
   },
 
   // Admin siparis yonetimi (support): filtrelenebilir siparis listesi
@@ -1042,18 +1125,28 @@ const pages = {
       const ship = so.tracking_no
         ? `<div class="sum-line"><span>${esc(t('cargo'))}</span><span>${esc(shipping.carrierLabel(so.carrier))} &middot; ${esc(so.tracking_no)}</span></div>`
         : '';
-      const retLabel = so.return_status === 'refunded' ? `<span class="badge ok">${esc(t('rt_st_refunded'))}</span>`
-        : so.return_status === 'rejected' ? `<span class="badge off">${esc(t('rt_st_rejected'))}</span>`
-        : so.return_status === 'requested' ? `<span class="badge warn">${esc(t('rt_st_requested'))}</span>` : '';
-      const retBlock = so.canReturn ? `
+      const rr = so.returnRow;
+      let retBlock = '';
+      if (so.canReturn) {
+        retBlock = `
         <details class="ret-request"><summary>${esc(t('rt_request'))}</summary>
           <form action="/returns" method="post" class="ret-req-form">
             <input type="hidden" name="seller_order_id" value="${so.id}">
             <textarea name="reason" rows="2" placeholder="${esc(t('rt_reason_ph'))}" maxlength="500"></textarea>
             <button class="btn btn-light" type="submit">${esc(t('rt_request_btn'))}</button>
           </form>
-        </details>`
-        : (retLabel ? `<div class="sum-line"><span>${esc(t('rt_status'))}</span><span>${retLabel}</span></div>` : '');
+        </details>`;
+      } else if (rr) {
+        // Kabul edilince alici iade adresine kargolar
+        const shipBack = rr.status === 'accepted' ? `
+          <div class="notice">${esc(t('rt_buyer_ship_back'))}
+            <div class="sum-line small"><span>${esc(t('rt_return_addr'))}</span><span>${esc(rr.return_address || '-')}</span></div>
+            ${rr.return_tracking ? `<div class="sum-line small"><span>${esc(t('cargo'))}</span><span>${esc(rr.return_carrier || '')} ${esc(rr.return_tracking)}</span></div>` : ''}
+          </div>` : '';
+        const disp = rr.status === 'disputed' && rr.ticket_id ? ` <a class="link-ok" href="/tickets/${rr.ticket_id}">${esc(t('rt_view_ticket'))}</a>` : '';
+        const refunded = rr.status === 'refunded' && rr.refund_cents ? ` <span class="muted small">${ctx.price(rr.refund_cents, so.currency)}</span>` : '';
+        retBlock = `<div class="sum-line"><span>${esc(t('rt_status'))}</span><span>${rtBadge(ctx, rr.status)}${refunded}${disp}</span></div>${shipBack}`;
+      }
       const tkBlock = `
         <details class="ret-request"><summary>${esc(t('tk_open'))}</summary>
           <form action="/tickets" method="post" class="ret-req-form">

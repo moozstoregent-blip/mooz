@@ -198,6 +198,13 @@ db.exec(`
     body        TEXT NOT NULL DEFAULT '',
     created_at  TEXT NOT NULL DEFAULT (datetime('now'))
   );
+
+  -- Platform ayarlari (anahtar/deger): auto_refund vb.
+  CREATE TABLE IF NOT EXISTS settings (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
 `);
 
 // Odeme saglayici satirlarini garanti et (keyler bos; admin panelden girilir)
@@ -267,7 +274,14 @@ ensureColumn('orders', 'discount_cents', 'INTEGER DEFAULT 0');
 ensureColumn('orders', 'coupon_code', "TEXT DEFAULT ''");
 ensureColumn('seller_orders', 'seen', 'INTEGER DEFAULT 0');
 ensureColumn('seller_orders', 'payout_status', "TEXT DEFAULT 'pending'");  // pending | paid
-ensureColumn('seller_orders', 'return_status', "TEXT DEFAULT 'none'");     // none | requested | refunded | rejected
+ensureColumn('seller_orders', 'return_status', "TEXT DEFAULT 'none'");     // none | requested | accepted | approved | refunded | rejected | disputed
+// Magaza-odakli iade: satici alanlari
+ensureColumn('returns', 'return_address', "TEXT DEFAULT ''");   // satici iade adresi
+ensureColumn('returns', 'return_tracking', "TEXT DEFAULT ''");  // iade kargo takip no
+ensureColumn('returns', 'return_carrier', "TEXT DEFAULT ''");   // iade kargo firmasi
+ensureColumn('returns', 'inspection', "TEXT DEFAULT ''");       // '' | intact | damaged
+ensureColumn('returns', 'seller_note', "TEXT DEFAULT ''");      // satici notu (ret/hasar sebebi)
+ensureColumn('returns', 'ticket_id', 'INTEGER');               // anlasmazlikta acilan tiket
 // Satici KYC / isletme bilgileri
 ensureColumn('stores', 'company_name', "TEXT DEFAULT ''");
 ensureColumn('stores', 'kbo', "TEXT DEFAULT ''");          // ondernemingsnummer

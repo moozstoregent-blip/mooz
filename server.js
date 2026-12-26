@@ -146,6 +146,10 @@ function buildCtx(req, res) {
   const openTickets = (user && user.role === 'seller' && myStore)
     ? db.prepare("SELECT COUNT(*) AS n FROM tickets WHERE store_id = ? AND status = 'open' AND last_role <> 'seller'").get(myStore.id).n
     : 0;
+  // Satici icin islem bekleyen iade sayisi (talep geldi / iade yolda)
+  const openReturns = (user && user.role === 'seller' && myStore)
+    ? db.prepare("SELECT COUNT(*) AS n FROM returns WHERE store_id = ? AND status IN ('requested','accepted')").get(myStore.id).n
+    : 0;
   // Admin (support) icin acik tiket sayisi
   const adminOpenTickets = (user && user.role === 'admin' && hasPerm(user, 'support'))
     ? db.prepare("SELECT COUNT(*) AS n FROM tickets WHERE status = 'open'").get().n
@@ -176,6 +180,7 @@ function buildCtx(req, res) {
     favCount: favSet.size,
     newOrders,
     openTickets,
+    openReturns,
     adminOpenTickets,
     couponCode,
     hasPerm: (key) => hasPerm(user, key),
@@ -811,6 +816,42 @@ add('POST', '/admin/payouts/:storeId/pay', (ctx) => {
 });
 
 // --- Iadeler / geri odeme (finance yetkisi) ---
+// ---- Platform ayarlari (anahtar/deger) ----
+function getSetting(key, def) {
+  const row = db.prepare('SELECT value FROM settings WHERE key=?').get(key);
+  return row ? row.value : def;
+}
+function setSetting(key, val) {
+  db.prepare("INSERT INTO settings (key,value,updated_at) VALUES (?,?,datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')").run(key, String(val));
+}
+function autoRefundOn() { return getSetting('auto_refund', '0') === '1'; }
+
+// ---- Ortak geri odeme (refund) islemi: hem admin hem satici-auto yolu kullanir ----
+// Gercek saglayici varsa API ile; simulasyon/desteklenmiyorsa manuel isaretle.
+async function performRefund(r, amountCents, note) {
+  const so = db.prepare('SELECT * FROM seller_orders WHERE id=?').get(r.seller_order_id);
+  const order = db.prepare('SELECT * FROM orders WHERE id=?').get(r.order_id);
+  let amount = Math.min(Math.max(1, amountCents || so.subtotal_cents), so.subtotal_cents);
+  const isFull = amount >= so.subtotal_cents;
+  let refundRef = 'manual';
+  if (order && order.payment_ref && (order.payment_method === 'mollie' || order.payment_method === 'stripe')) {
+    const res = await payment.refund({ provider: order.payment_method, ref: order.payment_ref, amountCents: amount, currency: so.currency });
+    if (res.ok) { refundRef = res.refundRef || 'ok'; }
+    else if (!res.unsupported) { return { ok: false, error: res.error }; }
+  }
+  db.prepare("UPDATE returns SET status='refunded', refund_cents=?, refund_ref=?, admin_note=CASE WHEN ?='' THEN admin_note ELSE ? END, updated_at=datetime('now') WHERE id=?")
+    .run(amount, refundRef, (note || '').toString().slice(0, 200), (note || '').toString().slice(0, 200), r.id);
+  db.prepare("UPDATE seller_orders SET return_status='refunded' WHERE id=?").run(r.seller_order_id);
+  // Stok sadece TAM iadede geri yuklenir (kismi iade: urun musteride kalir)
+  if (isFull) {
+    const inc = db.prepare('UPDATE products SET stock = stock + ? WHERE id = ?');
+    db.prepare('SELECT product_id, qty FROM order_items WHERE seller_order_id=?').all(r.seller_order_id)
+      .forEach(it => { if (it.product_id) inc.run(it.qty, it.product_id); });
+  }
+  sendRefundEmail(r.id, amount, so.currency);
+  return { ok: true, amount, isFull, refundRef, currency: so.currency };
+}
+
 add('GET', '/admin/returns', (ctx) => {
   if (!requirePerm(ctx, 'finance')) return;
   const rows = db.prepare(`
@@ -821,50 +862,41 @@ add('GET', '/admin/returns', (ctx) => {
     JOIN users u ON u.id = r.buyer_id
     JOIN orders o ON o.id = r.order_id
     JOIN seller_orders so ON so.id = r.seller_order_id
-    ORDER BY CASE r.status WHEN 'requested' THEN 0 ELSE 1 END, r.created_at DESC`).all();
+    ORDER BY CASE r.status WHEN 'approved' THEN 0 WHEN 'requested' THEN 1 WHEN 'disputed' THEN 2 ELSE 3 END, r.created_at DESC`).all();
   ctx.title = 'Iadeler';
-  ctx.send(pages.adminReturns(ctx, { rows }));
+  ctx.send(pages.adminReturns(ctx, { rows, autoRefund: autoRefundOn() }));
 });
 
-// Geri odeme: gercek saglayici varsa API ile; simulasyon/desteklenmiyorsa manuel isaretle
+// Admin: otomatik iade (auto-refund) anahtarini ac/kapat
+add('POST', '/admin/returns/auto-refund', (ctx) => {
+  if (!requirePerm(ctx, 'finance')) return;
+  setSetting('auto_refund', ctx.body.enabled === '1' ? '1' : '0');
+  ctx.flashMsg(ctx.t(autoRefundOn() ? 'rt_auto_on_msg' : 'rt_auto_off_msg'));
+  ctx.redirect('/admin/returns');
+});
+
+// Admin geri odeme: 'requested' (dogrudan) veya 'approved' (satici saglam teslim aldi, admin onayi) uzerinden
 add('POST', '/admin/returns/:id/refund', async (ctx) => {
   if (!requirePerm(ctx, 'finance')) return;
   const r = db.prepare('SELECT * FROM returns WHERE id=?').get(ctx.params.id);
-  if (!r || r.status !== 'requested') { ctx.flashMsg(ctx.t('fl_ret_notfound')); return ctx.redirect('/admin/returns'); }
+  if (!r || !['requested', 'approved'].includes(r.status)) { ctx.flashMsg(ctx.t('fl_ret_notfound')); return ctx.redirect('/admin/returns'); }
   const so = db.prepare('SELECT * FROM seller_orders WHERE id=?').get(r.seller_order_id);
-  const order = db.prepare('SELECT * FROM orders WHERE id=?').get(r.order_id);
-  // Tutar: admin kismi girebilir (bos/gecersiz -> tam tutar). 1..subtotal araligina sikistir.
   let amount = so.subtotal_cents;
   const raw = String(ctx.body.amount || '').replace(',', '.').trim();
   if (raw) {
     const cents = Math.round(parseFloat(raw) * 100);
     if (isFinite(cents) && cents > 0) amount = Math.min(cents, so.subtotal_cents);
   }
-  const isFull = amount >= so.subtotal_cents;
-  let refundRef = 'manual';
-  if (order.payment_ref && (order.payment_method === 'mollie' || order.payment_method === 'stripe')) {
-    const res = await payment.refund({ provider: order.payment_method, ref: order.payment_ref, amountCents: amount, currency: so.currency });
-    if (res.ok) { refundRef = res.refundRef || 'ok'; }
-    else if (!res.unsupported) { ctx.flashMsg(ctx.t('fl_ret_refund_fail') + (res.error ? ' (' + res.error + ')' : '')); return ctx.redirect('/admin/returns'); }
-  }
-  db.prepare("UPDATE returns SET status='refunded', refund_cents=?, refund_ref=?, admin_note=?, updated_at=datetime('now') WHERE id=?")
-    .run(amount, refundRef, (ctx.body.note || '').toString().slice(0, 200), r.id);
-  db.prepare("UPDATE seller_orders SET return_status='refunded' WHERE id=?").run(r.seller_order_id);
-  // Stok sadece TAM iadede geri yuklenir (kismi iade: urun musteride kalir)
-  if (isFull) {
-    const inc = db.prepare('UPDATE products SET stock = stock + ? WHERE id = ?');
-    db.prepare('SELECT product_id, qty FROM order_items WHERE seller_order_id=?').all(r.seller_order_id)
-      .forEach(it => { if (it.product_id) inc.run(it.qty, it.product_id); });
-  }
-  sendRefundEmail(r.id, amount, so.currency);
-  ctx.flashMsg(ctx.t('fl_ret_refunded') + ' ' + H.money(amount, so.currency) + (isFull ? '' : ' (' + ctx.t('rt_partial') + ')') + (refundRef === 'manual' ? ' (' + ctx.t('fl_ret_manual') + ')' : ''));
+  const res = await performRefund(r, amount, ctx.body.note);
+  if (!res.ok) { ctx.flashMsg(ctx.t('fl_ret_refund_fail') + (res.error ? ' (' + res.error + ')' : '')); return ctx.redirect('/admin/returns'); }
+  ctx.flashMsg(ctx.t('fl_ret_refunded') + ' ' + H.money(res.amount, res.currency) + (res.isFull ? '' : ' (' + ctx.t('rt_partial') + ')') + (res.refundRef === 'manual' ? ' (' + ctx.t('fl_ret_manual') + ')' : ''));
   ctx.redirect('/admin/returns');
 });
 
 add('POST', '/admin/returns/:id/reject', (ctx) => {
   if (!requirePerm(ctx, 'finance')) return;
   const r = db.prepare('SELECT * FROM returns WHERE id=?').get(ctx.params.id);
-  if (!r || r.status !== 'requested') { ctx.flashMsg(ctx.t('fl_ret_notfound')); return ctx.redirect('/admin/returns'); }
+  if (!r || !['requested', 'approved', 'disputed'].includes(r.status)) { ctx.flashMsg(ctx.t('fl_ret_notfound')); return ctx.redirect('/admin/returns'); }
   db.prepare("UPDATE returns SET status='rejected', admin_note=?, updated_at=datetime('now') WHERE id=?")
     .run((ctx.body.note || '').toString().slice(0, 200), r.id);
   db.prepare("UPDATE seller_orders SET return_status='rejected' WHERE id=?").run(r.seller_order_id);
@@ -1300,6 +1332,7 @@ add('GET', '/orders/:id', (ctx) => {
   sellerOrders.forEach(so => {
     so.items = db.prepare('SELECT * FROM order_items WHERE seller_order_id=?').all(so.id);
     so.canReturn = returnEligible(order, so);
+    so.returnRow = db.prepare('SELECT * FROM returns WHERE seller_order_id=? ORDER BY id DESC LIMIT 1').get(so.id);
   });
   ctx.title = 'Siparis #' + order.id;
   ctx.send(pages.orderDetail(ctx, { order, sellerOrders }));
@@ -1329,6 +1362,91 @@ add('POST', '/returns', (ctx) => {
   db.prepare("UPDATE seller_orders SET return_status='requested' WHERE id=?").run(so.id);
   ctx.flashMsg(ctx.t('fl_ret_created'));
   ctx.redirect('/orders/' + so.order_id);
+});
+
+// =========================================================================
+//  MAGAZA-ODAKLI IADE  (satici yonetir, platform hakem + para)
+// =========================================================================
+// Iadeyi yukle + satici sahipligini dogrula
+function loadSellerReturn(ctx, id) {
+  if (!ctx.myStore) { ctx.flashMsg(ctx.t('fl_store_notfound')); ctx.redirect('/seller'); return null; }
+  const r = db.prepare('SELECT * FROM returns WHERE id=?').get(id);
+  if (!r || r.store_id !== ctx.myStore.id) { ctx.flashMsg(ctx.t('fl_ret_notfound')); ctx.redirect('/seller/returns'); return null; }
+  return r;
+}
+
+// Satici: magazasina gelen iade talepleri
+add('GET', '/seller/returns', (ctx) => {
+  if (!requireRole(ctx, 'seller')) return;
+  if (!ctx.myStore) { ctx.flashMsg(ctx.t('fl_store_notfound')); return ctx.redirect('/seller'); }
+  const rows = db.prepare(`SELECT r.*, u.name AS buyer_name, so.subtotal_cents, so.currency AS so_currency
+    FROM returns r JOIN users u ON u.id = r.buyer_id JOIN seller_orders so ON so.id = r.seller_order_id
+    WHERE r.store_id = ?
+    ORDER BY CASE r.status WHEN 'requested' THEN 0 WHEN 'accepted' THEN 1 ELSE 2 END, r.created_at DESC`).all(ctx.myStore.id);
+  ctx.title = ctx.t('rt_title');
+  ctx.send(pages.sellerReturns(ctx, { rows, autoRefund: autoRefundOn() }));
+});
+
+// Satici: talebi kabul et -> iade adresi + takip no ver (manuel)
+add('POST', '/seller/returns/:id/accept', (ctx) => {
+  const r = loadSellerReturn(ctx, ctx.params.id); if (!r) return;
+  if (r.status !== 'requested') { ctx.flashMsg(ctx.t('fl_ret_notfound')); return ctx.redirect('/seller/returns'); }
+  const addr = (ctx.body.return_address || '').toString().trim().slice(0, 300);
+  if (!addr) { ctx.flashMsg(ctx.t('rt_fl_need_addr')); return ctx.redirect('/seller/returns'); }
+  db.prepare("UPDATE returns SET status='accepted', return_address=?, return_carrier=?, return_tracking=?, updated_at=datetime('now') WHERE id=?")
+    .run(addr, (ctx.body.return_carrier || '').toString().slice(0, 60), (ctx.body.return_tracking || '').toString().slice(0, 100), r.id);
+  db.prepare("UPDATE seller_orders SET return_status='accepted' WHERE id=?").run(r.seller_order_id);
+  ctx.flashMsg(ctx.t('rt_fl_accepted'));
+  ctx.redirect('/seller/returns');
+});
+
+// Satici: talebi reddet (14 gun cayma hakki disi / istisna; sebep zorunlu)
+add('POST', '/seller/returns/:id/reject', (ctx) => {
+  const r = loadSellerReturn(ctx, ctx.params.id); if (!r) return;
+  if (!['requested', 'accepted'].includes(r.status)) { ctx.flashMsg(ctx.t('fl_ret_notfound')); return ctx.redirect('/seller/returns'); }
+  const note = (ctx.body.seller_note || '').toString().trim().slice(0, 300);
+  if (!note) { ctx.flashMsg(ctx.t('rt_fl_need_reason')); return ctx.redirect('/seller/returns'); }
+  db.prepare("UPDATE returns SET status='rejected', seller_note=?, updated_at=datetime('now') WHERE id=?").run(note, r.id);
+  db.prepare("UPDATE seller_orders SET return_status='rejected' WHERE id=?").run(r.seller_order_id);
+  ctx.flashMsg(ctx.t('fl_ret_rejected'));
+  ctx.redirect('/seller/returns');
+});
+
+// Satici: urunu sağlam teslim aldim -> iade sureci (auto ise hemen iade, degilse admin onayina)
+add('POST', '/seller/returns/:id/intact', async (ctx) => {
+  const r = loadSellerReturn(ctx, ctx.params.id); if (!r) return;
+  if (r.status !== 'accepted') { ctx.flashMsg(ctx.t('fl_ret_notfound')); return ctx.redirect('/seller/returns'); }
+  db.prepare("UPDATE returns SET inspection='intact', updated_at=datetime('now') WHERE id=?").run(r.id);
+  if (autoRefundOn()) {
+    const res = await performRefund(r, 0, ctx.t('rt_auto_note'));
+    if (!res.ok) { ctx.flashMsg(ctx.t('fl_ret_refund_fail') + (res.error ? ' (' + res.error + ')' : '')); return ctx.redirect('/seller/returns'); }
+    ctx.flashMsg(ctx.t('fl_ret_refunded') + ' ' + H.money(res.amount, res.currency));
+  } else {
+    db.prepare("UPDATE returns SET status='approved', updated_at=datetime('now') WHERE id=?").run(r.id);
+    db.prepare("UPDATE seller_orders SET return_status='approved' WHERE id=?").run(r.seller_order_id);
+    ctx.flashMsg(ctx.t('rt_fl_approved'));
+  }
+  ctx.redirect('/seller/returns');
+});
+
+// Satici: urunu kabul etmiyorum (hasarli/anlasmazlik) -> musteriye geri + tiket ac (admin hakem)
+add('POST', '/seller/returns/:id/damaged', (ctx) => {
+  const r = loadSellerReturn(ctx, ctx.params.id); if (!r) return;
+  if (r.status !== 'accepted') { ctx.flashMsg(ctx.t('fl_ret_notfound')); return ctx.redirect('/seller/returns'); }
+  const note = (ctx.body.seller_note || '').toString().trim().slice(0, 500);
+  if (!note) { ctx.flashMsg(ctx.t('rt_fl_need_reason')); return ctx.redirect('/seller/returns'); }
+  // Anlasmazlik tiketi ac (iade kategorisi) - alici<->satici, admin hakem
+  const subject = ctx.t('rt_dispute_subject') + ' #' + r.order_id;
+  const info = db.prepare(`INSERT INTO tickets (order_id, seller_order_id, store_id, buyer_id, subject, category, status, last_role, due_at)
+    VALUES (?,?,?,?,?,'return','open','seller',?)`).run(r.order_id, r.seller_order_id, r.store_id, r.buyer_id, subject, ticketSlaStamp());
+  const tid = Number(info.lastInsertRowid);
+  db.prepare("INSERT INTO ticket_messages (ticket_id, author_role, author_id, body) VALUES (?, 'seller', ?, ?)")
+    .run(tid, ctx.user.id, ctx.t('rt_dispute_msg_prefix') + ' ' + note);
+  db.prepare("UPDATE returns SET status='disputed', inspection='damaged', seller_note=?, ticket_id=?, updated_at=datetime('now') WHERE id=?").run(note, tid, r.id);
+  db.prepare("UPDATE seller_orders SET return_status='disputed' WHERE id=?").run(r.seller_order_id);
+  sendTicketEmail(tid, 'seller');
+  ctx.flashMsg(ctx.t('rt_fl_disputed'));
+  ctx.redirect('/tickets/' + tid);
 });
 
 add('GET', '/seller/orders', (ctx) => {
