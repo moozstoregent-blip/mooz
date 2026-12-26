@@ -535,6 +535,7 @@ add('GET', '/seller', (ctx) => {
     salesChart = fillDays(byDay, 14);
   }
   ctx.title = 'Satici Paneli';
+  ctx.allowedDays = allowedSettlementDays();
   ctx.send(pages.sellerDashboard(ctx, { store, productCount, earnings, salesChart }));
 });
 
@@ -581,8 +582,11 @@ add('POST', '/seller/products', (ctx) => {
 add('POST', '/seller/store', (ctx) => {
   if (!requireRole(ctx, 'seller')) return;
   const b = ctx.body;
-  db.prepare('UPDATE stores SET description = ? WHERE id = ?')
-    .run((b.description || '').slice(0, 300), ctx.myStore.id);
+  // Mahsuplasma gunleri: sadece platformun izin verdigi gunlerden secilebilir (bos = tum izinli gunler)
+  const allowed = allowedSettlementDays();
+  const picked = String(b.settlement_days || '').split(',').map(s => parseInt(s.trim(), 10)).filter(n => allowed.includes(n));
+  db.prepare('UPDATE stores SET description = ?, settlement_days = ? WHERE id = ?')
+    .run((b.description || '').slice(0, 300), [...new Set(picked)].sort((a, b) => a - b).join(','), ctx.myStore.id);
   ctx.flashMsg(ctx.t('fl_store_updated'));
   ctx.redirect('/seller');
 });
@@ -793,26 +797,84 @@ add('GET', '/admin/payouts', (ctx) => {
   ctx.send(pages.adminPayouts(ctx, { stores, history }));
 });
 
+// Manuel "simdi kapat/ode": donemsel mahsuplasma motorunu hemen calistirir (tutarli, cift saymaz)
 add('POST', '/admin/payouts/:storeId/pay', (ctx) => {
   if (!requirePerm(ctx, 'finance')) return;
-  const storeId = ctx.params.storeId;
-  const store = db.prepare('SELECT id,name FROM stores WHERE id=?').get(storeId);
+  const store = db.prepare('SELECT id,name FROM stores WHERE id=?').get(ctx.params.storeId);
   if (!store) { ctx.flashMsg(ctx.t('fl_store_notfound')); return ctx.redirect('/admin/payouts'); }
-  const row = db.prepare(`
-    SELECT COALESCE(SUM(MAX(0, (so.subtotal_cents - so.commission_cents) - (SELECT COALESCE(SUM(refund_cents),0) FROM returns WHERE seller_order_id=so.id AND status='refunded'))),0) AS net,
-      COUNT(*) AS n
-    FROM seller_orders so
-    WHERE so.store_id=? AND so.payout_status='pending'
-      AND so.order_id IN (SELECT id FROM orders WHERE status='odendi')`).get(storeId);
-  if (!row.n || row.net <= 0) { ctx.flashMsg(ctx.t('fl_payout_none')); return ctx.redirect('/admin/payouts'); }
-  db.prepare(`UPDATE seller_orders SET payout_status='paid'
-    WHERE store_id=? AND payout_status='pending'
-      AND order_id IN (SELECT id FROM orders WHERE status='odendi')`).run(storeId);
-  const note = (ctx.body.note || '').toString().slice(0, 200);
-  db.prepare('INSERT INTO payouts (store_id, amount_cents, currency, note) VALUES (?,?,?,?)')
-    .run(storeId, row.net, 'EUR', note);
-  ctx.flashMsg(ctx.t('fl_payout_done') + ' ' + store.name + ' — ' + H.money(row.net, 'EUR'));
+  const res = runSettlement(store.id);
+  if (!res.ok) { ctx.flashMsg(ctx.t('fl_payout_none')); return ctx.redirect('/admin/payouts'); }
+  if (res.type === 'payout') ctx.flashMsg(ctx.t('fl_payout_done') + ' ' + store.name + ' — ' + H.money(res.net, 'EUR'));
+  else ctx.flashMsg(ctx.t('st_fl_invoice') + ' ' + store.name + ' — ' + H.money(-res.net, 'EUR'));
   ctx.redirect('/admin/payouts');
+});
+
+// --- Donemsel mahsuplasma yonetimi (finance) ---
+add('GET', '/admin/settlements', (ctx) => {
+  if (!requirePerm(ctx, 'finance')) return;
+  const allowed = getSetting('allowed_settlement_days', '1,15');
+  const stores = db.prepare("SELECT * FROM stores WHERE status='active' ORDER BY name").all();
+  const due = stores.filter(s => settlementDueToday(s));
+  const settlements = db.prepare(`SELECT st.*, s.name AS store_name FROM settlements st JOIN stores s ON s.id=st.store_id ORDER BY st.id DESC LIMIT 50`).all();
+  const invoices = db.prepare(`SELECT i.*, s.name AS store_name FROM invoices i JOIN stores s ON s.id=i.store_id ORDER BY CASE i.status WHEN 'open' THEN 0 ELSE 1 END, i.id DESC LIMIT 50`).all();
+  ctx.title = ctx.t('st_title');
+  ctx.send(pages.adminSettlements(ctx, { allowed, stores, due, settlements, invoices }));
+});
+
+// Izin verilen kapatma gunlerini ayarla (CSV, 1..31)
+add('POST', '/admin/settlements/days', (ctx) => {
+  if (!requirePerm(ctx, 'finance')) return;
+  const days = String(ctx.body.days || '').split(',').map(s => parseInt(s.trim(), 10)).filter(n => n >= 1 && n <= 31);
+  setSetting('allowed_settlement_days', [...new Set(days)].sort((a, b) => a - b).join(',') || '1,15');
+  ctx.flashMsg(ctx.t('st_fl_days_saved'));
+  ctx.redirect('/admin/settlements');
+});
+
+// Vadesi gelen tum magazalar icin kapat
+add('POST', '/admin/settlements/run', (ctx) => {
+  if (!requirePerm(ctx, 'finance')) return;
+  const stores = db.prepare("SELECT * FROM stores WHERE status='active'").all().filter(s => settlementDueToday(s));
+  let payouts = 0, invoices = 0;
+  for (const s of stores) { const r = runSettlement(s.id); if (r.ok) { r.type === 'payout' ? payouts++ : invoices++; } }
+  ctx.flashMsg(ctx.t('st_fl_run_done') + ' — ' + ctx.t('st_payout') + ': ' + payouts + ', ' + ctx.t('st_invoice') + ': ' + invoices);
+  ctx.redirect('/admin/settlements');
+});
+
+// Tek bir magazayi simdi kapat (manuel)
+add('POST', '/admin/settlements/run/:storeId', (ctx) => {
+  if (!requirePerm(ctx, 'finance')) return;
+  const store = db.prepare('SELECT id,name FROM stores WHERE id=?').get(ctx.params.storeId);
+  if (!store) { ctx.flashMsg(ctx.t('fl_store_notfound')); return ctx.redirect('/admin/settlements'); }
+  const r = runSettlement(store.id);
+  if (!r.ok) ctx.flashMsg(ctx.t('st_fl_nothing') + ' ' + store.name);
+  else if (r.type === 'payout') ctx.flashMsg(ctx.t('fl_payout_done') + ' ' + store.name + ' — ' + H.money(r.net, 'EUR'));
+  else ctx.flashMsg(ctx.t('st_fl_invoice') + ' ' + store.name + ' — ' + H.money(-r.net, 'EUR'));
+  ctx.redirect('/admin/settlements');
+});
+
+// Faturayi odendi isaretle
+add('POST', '/admin/invoices/:id/paid', (ctx) => {
+  if (!requirePerm(ctx, 'finance')) return;
+  db.prepare("UPDATE invoices SET status='paid', paid_at=datetime('now') WHERE id=?").run(ctx.params.id);
+  ctx.flashMsg(ctx.t('st_fl_invoice_paid'));
+  ctx.redirect('/admin/settlements');
+});
+
+// Satici: finans / ekstre (mahsuplasma + fatura + odeme gecmisi)
+add('GET', '/seller/finance', (ctx) => {
+  if (!requireRole(ctx, 'seller')) return;
+  if (!ctx.myStore) { ctx.flashMsg(ctx.t('fl_store_notfound')); return ctx.redirect('/seller'); }
+  const sid = ctx.myStore.id;
+  // Kapatilmamis (bekleyen) net tahmini
+  const pend = db.prepare(`SELECT COALESCE(SUM(so.subtotal_cents - so.commission_cents),0) AS net
+    FROM seller_orders so WHERE so.store_id=? AND so.payout_status='pending'
+      AND so.order_id IN (SELECT id FROM orders WHERE status='odendi')`).get(sid).net;
+  const pendRef = db.prepare("SELECT COALESCE(SUM(refund_cents),0) AS n FROM returns WHERE store_id=? AND status='refunded' AND settled=0").get(sid).n;
+  const settlements = db.prepare('SELECT * FROM settlements WHERE store_id=? ORDER BY id DESC LIMIT 50').all(sid);
+  const invoices = db.prepare("SELECT * FROM invoices WHERE store_id=? ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, id DESC LIMIT 50").all(sid);
+  const payouts = db.prepare('SELECT * FROM payouts WHERE store_id=? ORDER BY id DESC LIMIT 50').all(sid);
+  ctx.title = ctx.t('sf_title');
+  ctx.send(pages.sellerFinance(ctx, { pendingNet: pend - pendRef, settlements, invoices, payouts, days: storeSettlementDays(ctx.myStore), allowed: allowedSettlementDays() }));
 });
 
 // --- Iadeler / geri odeme (finance yetkisi) ---
@@ -825,6 +887,87 @@ function setSetting(key, val) {
   db.prepare("INSERT INTO settings (key,value,updated_at) VALUES (?,?,datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')").run(key, String(val));
 }
 function autoRefundOn() { return getSetting('auto_refund', '0') === '1'; }
+
+// =========================================================================
+//  DONEMSEL MAHSUPLASMA (settlement) + FATURALANDIRMA
+// =========================================================================
+// Platformun izin verdigi kapatma gunleri (ayin gunleri, CSV). Varsayilan 1 ve 15.
+function allowedSettlementDays() {
+  return getSetting('allowed_settlement_days', '1,15').split(',').map(s => parseInt(s.trim(), 10)).filter(n => n >= 1 && n <= 31);
+}
+// Magazanin etkin gunleri: kendi sectikleri (bos ise tum izinli gunler)
+function storeSettlementDays(store) {
+  const own = (store.settlement_days || '').split(',').map(s => parseInt(s.trim(), 10)).filter(n => n >= 1 && n <= 31);
+  const allowed = allowedSettlementDays();
+  const eff = own.length ? own.filter(d => allowed.includes(d)) : allowed;
+  return eff.length ? eff : allowed;
+}
+// Bugun bu magaza icin kapatma gunu mu (ve bugun henuz kapatilmadi mi)?
+function settlementDueToday(store) {
+  const today = new Date().getUTCDate();
+  const days = storeSettlementDays(store);
+  // Ay sonu kisaysa 29/30/31 secili gun bugune denk getirilir
+  const dim = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + 1, 0)).getUTCDate();
+  const match = days.includes(today) || (today === dim && days.some(d => d > dim));
+  if (!match) return false;
+  const done = db.prepare("SELECT 1 FROM settlements WHERE store_id=? AND date(period_end)=date('now') LIMIT 1").get(store.id);
+  return !done;
+}
+
+// Fatura bildirim maili (magaza borclu)
+function sendInvoiceEmail(invoiceId) {
+  try {
+    const inv = db.prepare(`SELECT i.*, s.name AS store_name, u.email AS owner_email
+      FROM invoices i JOIN stores s ON s.id=i.store_id JOIN users u ON u.id=s.user_id WHERE i.id=?`).get(invoiceId);
+    if (!inv) return;
+    const body =
+      '<p>Beste ' + H.esc(inv.store_name) + ',</p>' +
+      '<p>Voor de afgelopen periode is je saldo negatief. Hierbij een factuur van <b>' + H.money(inv.amount_cents, inv.currency) + '</b> (factuur #' + inv.id + ').</p>' +
+      '<p style="color:#71717a;font-size:13px">Dit bedrag (o.a. terugbetalingen die de verkopen oversteeg) wordt met je volgende uitbetalingen verrekend of apart gefactureerd.</p>';
+    mailer.send({
+      to: inv.owner_email,
+      subject: config.brand.name + ' — Factuur #' + inv.id + ' (' + H.money(inv.amount_cents, inv.currency) + ')',
+      html: mailer.layout('Nieuwe factuur', body),
+      text: 'Factuur #' + inv.id + ': ' + H.money(inv.amount_cents, inv.currency) + ' te betalen.',
+    }).catch(() => {});
+  } catch (e) { console.log('[MAIL] sendInvoiceEmail hata:', e && e.message); }
+}
+
+// ÇEKIRDEK: bir magaza icin donemi kapat. Pozitif net -> payout; negatif -> fatura.
+// payout_status ile tutarlidir (ayni seller_order iki kez sayilmaz). Manuel odeme de bunu kullanir.
+function runSettlement(storeId) {
+  const store = db.prepare('SELECT * FROM stores WHERE id=?').get(storeId);
+  if (!store) return { ok: false, error: 'store' };
+  const sos = db.prepare(`SELECT so.* FROM seller_orders so
+    WHERE so.store_id=? AND so.payout_status='pending'
+      AND so.order_id IN (SELECT id FROM orders WHERE status='odendi')`).all(storeId);
+  const refunds = db.prepare(`SELECT id, refund_cents FROM returns
+    WHERE store_id=? AND status='refunded' AND settled=0`).all(storeId);
+  if (!sos.length && !refunds.length) return { ok: false, empty: true };
+  let gross = 0, commission = 0;
+  for (const so of sos) { gross += so.subtotal_cents; commission += so.commission_cents; }
+  let refundsTot = 0;
+  for (const r of refunds) refundsTot += r.refund_cents;
+  const net = (gross - commission) - refundsTot;
+  const type = net >= 0 ? 'payout' : 'invoice';
+  const periodStart = getSetting('settle_last_' + storeId, store.created_at);
+  const now = db.prepare("SELECT datetime('now') AS t").get().t;
+  const info = db.prepare(`INSERT INTO settlements (store_id, period_start, period_end, gross_cents, commission_cents, refunds_cents, net_cents, type)
+    VALUES (?,?,?,?,?,?,?,?)`).run(storeId, periodStart, now, gross, commission, refundsTot, net, type);
+  const sid = Number(info.lastInsertRowid);
+  const mSo = db.prepare("UPDATE seller_orders SET payout_status='paid', settlement_id=? WHERE id=?");
+  for (const so of sos) mSo.run(sid, so.id);
+  const mR = db.prepare('UPDATE returns SET settled=1, settlement_id=? WHERE id=?');
+  for (const r of refunds) mR.run(sid, r.id);
+  setSetting('settle_last_' + storeId, now);
+  if (type === 'payout') {
+    if (net > 0) db.prepare('INSERT INTO payouts (store_id, amount_cents, currency, note) VALUES (?,?,?,?)').run(storeId, net, 'EUR', 'settlement #' + sid);
+  } else {
+    const inv = db.prepare("INSERT INTO invoices (store_id, settlement_id, amount_cents, currency, status) VALUES (?,?,?,?,'open')").run(storeId, sid, -net, 'EUR');
+    sendInvoiceEmail(Number(inv.lastInsertRowid));
+  }
+  return { ok: true, type, net, settlementId: sid, gross, commission, refunds: refundsTot };
+}
 
 // ---- Ortak geri odeme (refund) islemi: hem admin hem satici-auto yolu kullanir ----
 // Gercek saglayici varsa API ile; simulasyon/desteklenmiyorsa manuel isaretle.

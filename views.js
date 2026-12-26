@@ -517,6 +517,7 @@ const pages = {
         <a class="btn btn-ghost nav-badge-wrap" href="/seller/orders">${esc(t('sp_incoming'))}${ctx.newOrders ? `<span class="nav-badge">${ctx.newOrders}</span>` : ''}</a>
         <a class="btn btn-ghost nav-badge-wrap" href="/seller/tickets">${esc(t('tk_nav'))}${ctx.openTickets ? `<span class="nav-badge">${ctx.openTickets}</span>` : ''}</a>
         <a class="btn btn-ghost nav-badge-wrap" href="/seller/returns">${esc(t('rt_nav'))}${ctx.openReturns ? `<span class="nav-badge">${ctx.openReturns}</span>` : ''}</a>
+        <a class="btn btn-ghost" href="/seller/finance">${esc(t('sf_nav'))}</a>
         ${store.status === 'active' ? `<a class="btn btn-ghost" href="/store/${esc(store.slug)}">${esc(t('sp_view_store'))}</a>` : ''}
       </div>
       <div class="auth-card" style="max-width:none;margin:18px 0 0">
@@ -547,6 +548,9 @@ const pages = {
         <form action="/seller/store" method="post">
           <label>${esc(t('sp_store_desc_label'))}</label>
           <textarea name="description" rows="2" placeholder="${esc(t('sp_store_desc_ph'))}">${esc(store.description || '')}</textarea>
+          <label style="margin-top:12px">${esc(t('sf_cadence_label'))}</label>
+          <p class="muted small" style="margin:2px 0 6px">${esc(t('sf_cadence_desc'))} ${(ctx.allowedDays || []).join(', ')}</p>
+          <input name="settlement_days" value="${esc((store.settlement_days || ''))}" placeholder="${(ctx.allowedDays || []).join(',')}" maxlength="60">
           <button class="btn btn-brand" type="submit" style="margin-top:10px">${esc(t('save'))}</button>
         </form>
       </div>` : ''}` : ''}`);
@@ -611,6 +615,7 @@ const pages = {
     if (ctx.hasPerm('marketing')) navLinks.push(`<a class="btn btn-light" href="/admin/coupons">${esc(t('ad_nav_coupons'))}</a>`);
     if (ctx.hasPerm('finance')) navLinks.push(`<a class="btn btn-light" href="/admin/payments">${esc(t('pay_nav'))}</a>`);
     if (ctx.hasPerm('finance')) navLinks.push(`<a class="btn btn-light" href="/admin/payouts">${esc(t('po_nav'))}</a>`);
+    if (ctx.hasPerm('finance')) navLinks.push(`<a class="btn btn-light" href="/admin/settlements">${esc(t('st_nav'))}</a>`);
     if (ctx.hasPerm('finance')) navLinks.push(`<a class="btn btn-light" href="/admin/returns">${esc(t('rt_nav'))}</a>`);
     if (ctx.hasPerm('support')) navLinks.push(`<a class="btn btn-light" href="/admin/orders">${esc(t('ao_nav'))}</a>`);
     if (ctx.hasPerm('support')) navLinks.push(`<a class="btn btn-light nav-badge-wrap" href="/admin/tickets">${esc(t('tk_nav'))}${ctx.adminOpenTickets ? `<span class="nav-badge">${ctx.adminOpenTickets}</span>` : ''}</a>`);
@@ -843,6 +848,110 @@ const pages = {
       <div class="table-wrap"><table class="ptable">
         <thead><tr><th>${esc(t('po_th_date'))}</th><th>${esc(t('th_store'))}</th><th>${esc(t('po_th_amount'))}</th><th>${esc(t('po_th_note'))}</th></tr></thead>
         <tbody>${histRows}</tbody></table></div>`);
+  },
+
+  // Donemsel mahsuplasma + faturalandirma (finance)
+  adminSettlements(ctx, { allowed, stores, due, settlements, invoices }) {
+    const t = ctx.t;
+    const dueRows = due.length ? due.map(s => `<tr>
+      <td><strong>${esc(s.name)}</strong></td>
+      <td class="small muted">${esc((s.settlement_days || '').trim() || t('st_all_days'))}</td>
+      <td class="actions"><form action="/admin/settlements/run/${s.id}" method="post" onsubmit="return confirm('${esc(t('st_confirm_run'))} ${esc(s.name)}?')">
+        <button class="btn btn-brand" type="submit">${esc(t('st_run_one'))}</button></form></td></tr>`).join('')
+      : `<tr><td colspan="3" class="muted">${esc(t('st_due_none'))}</td></tr>`;
+
+    const setRows = settlements.length ? settlements.map(s => `<tr>
+      <td class="small">${esc((s.period_end || '').slice(0, 16))}</td>
+      <td>${esc(s.store_name)}</td>
+      <td class="small muted">${money(s.gross_cents, 'EUR')} − ${money(s.commission_cents, 'EUR')} − ${money(s.refunds_cents, 'EUR')}</td>
+      <td><strong class="${s.net_cents < 0 ? 'neg' : ''}">${money(s.net_cents, 'EUR')}</strong></td>
+      <td>${s.type === 'payout' ? `<span class="badge ok">${esc(t('st_payout'))}</span>` : `<span class="badge warn">${esc(t('st_invoice'))}</span>`}</td></tr>`).join('')
+      : `<tr><td colspan="5" class="muted">${esc(t('st_none'))}</td></tr>`;
+
+    const invRows = invoices.length ? invoices.map(i => `<tr>
+      <td class="small">#${i.id} · ${esc((i.created_at || '').slice(0, 16))}</td>
+      <td>${esc(i.store_name)}</td>
+      <td><strong>${money(i.amount_cents, i.currency)}</strong></td>
+      <td>${i.status === 'open'
+        ? `<form action="/admin/invoices/${i.id}/paid" method="post" onsubmit="return confirm('${esc(t('st_confirm_paid'))}')"><button class="btn btn-light" type="submit">${esc(t('st_mark_paid'))}</button></form>`
+        : `<span class="badge ok">${esc(t('st_paid'))} ${esc((i.paid_at || '').slice(0, 10))}</span>`}</td></tr>`).join('')
+      : `<tr><td colspan="4" class="muted">${esc(t('st_inv_none'))}</td></tr>`;
+
+    return layout(ctx, `
+      <div class="panel-head admin"><div><h1>${esc(t('st_title'))}</h1><p class="muted">${esc(t('st_sub'))}</p></div>
+        <a class="btn btn-light" href="/admin">&larr; ${esc(t('st_back'))}</a></div>
+      <div class="notice">${esc(t('st_info'))}</div>
+
+      <div class="auth-card" style="max-width:none">
+        <h3>${esc(t('st_days_title'))}</h3>
+        <p class="muted small">${esc(t('st_days_desc'))}</p>
+        <form action="/admin/settlements/days" method="post" style="display:flex;gap:8px;align-items:center">
+          <input name="days" value="${esc(allowed)}" placeholder="1,15" maxlength="60" style="max-width:200px">
+          <button class="btn btn-brand" type="submit">${esc(t('save'))}</button>
+        </form>
+      </div>
+
+      <div class="sect-h"><h2>${esc(t('st_due_title'))}</h2>
+        ${due.length ? `<form action="/admin/settlements/run" method="post" onsubmit="return confirm('${esc(t('st_confirm_run_all'))}')"><button class="btn btn-brand" type="submit">${esc(t('st_run_all'))} (${due.length})</button></form>` : ''}</div>
+      <div class="table-wrap"><table class="ptable">
+        <thead><tr><th>${esc(t('th_store'))}</th><th>${esc(t('st_cadence'))}</th><th>${esc(t('th_action'))}</th></tr></thead>
+        <tbody>${dueRows}</tbody></table></div>
+
+      <div class="sect-h"><h2>${esc(t('st_inv_title'))}</h2></div>
+      <div class="table-wrap"><table class="ptable">
+        <thead><tr><th>${esc(t('st_th_invoice'))}</th><th>${esc(t('th_store'))}</th><th>${esc(t('po_th_amount'))}</th><th>${esc(t('th_action'))}</th></tr></thead>
+        <tbody>${invRows}</tbody></table></div>
+
+      <div class="sect-h"><h2>${esc(t('st_hist_title'))}</h2></div>
+      <div class="table-wrap"><table class="ptable">
+        <thead><tr><th>${esc(t('po_th_date'))}</th><th>${esc(t('th_store'))}</th><th>${esc(t('st_breakdown'))}</th><th>${esc(t('st_net'))}</th><th>${esc(t('st_type'))}</th></tr></thead>
+        <tbody>${setRows}</tbody></table></div>`);
+  },
+
+  // Satici: finans ekstre (bekleyen + mahsuplasma + fatura + odeme)
+  sellerFinance(ctx, { pendingNet, settlements, invoices, payouts, days, allowed }) {
+    const t = ctx.t;
+    const back = `<a class="back" href="/seller">&larr; ${esc(t('seller_panel'))}</a>`;
+    const setRows = settlements.length ? settlements.map(s => `<tr>
+      <td class="small">${esc((s.period_end || '').slice(0, 16))}</td>
+      <td class="small muted">${money(s.gross_cents, 'EUR')} − ${money(s.commission_cents, 'EUR')} − ${money(s.refunds_cents, 'EUR')}</td>
+      <td><strong class="${s.net_cents < 0 ? 'neg' : ''}">${money(s.net_cents, 'EUR')}</strong></td>
+      <td>${s.type === 'payout' ? `<span class="badge ok">${esc(t('st_payout'))}</span>` : `<span class="badge warn">${esc(t('st_invoice'))}</span>`}</td></tr>`).join('')
+      : `<tr><td colspan="4" class="muted">${esc(t('st_none'))}</td></tr>`;
+    const invRows = invoices.length ? invoices.map(i => `<tr>
+      <td class="small">#${i.id} · ${esc((i.created_at || '').slice(0, 16))}</td>
+      <td><strong>${money(i.amount_cents, i.currency)}</strong></td>
+      <td>${i.status === 'open' ? `<span class="badge warn">${esc(t('st_open'))}</span>` : `<span class="badge ok">${esc(t('st_paid'))}</span>`}</td></tr>`).join('')
+      : `<tr><td colspan="3" class="muted">${esc(t('st_inv_none'))}</td></tr>`;
+    const payRows = payouts.length ? payouts.map(p => `<tr>
+      <td class="small">${esc((p.created_at || '').slice(0, 16))}</td>
+      <td><strong>${money(p.amount_cents, p.currency)}</strong></td>
+      <td class="small muted">${esc(p.note || '')}</td></tr>`).join('')
+      : `<tr><td colspan="3" class="muted">${esc(t('po_hist_none'))}</td></tr>`;
+
+    return layout(ctx, `
+      ${back}
+      <div class="panel-head seller"><div><h1>${esc(t('sf_title'))}</h1><p class="muted">${esc(t('sf_sub'))}</p></div></div>
+      <div class="stat-row">
+        <div class="stat-box"><div class="stat-k">${esc(t('sf_pending'))}</div><div class="stat-v">${money(pendingNet, 'EUR')}</div></div>
+        <div class="stat-box"><div class="stat-k">${esc(t('st_cadence'))}</div><div class="stat-v small">${(days || []).join(', ')}</div></div>
+      </div>
+      <p class="muted small">${esc(t('sf_cadence_note'))} <a href="/seller">${esc(t('sf_change'))}</a></p>
+
+      <div class="sect-h"><h2>${esc(t('st_inv_title'))}</h2></div>
+      <div class="table-wrap"><table class="ptable">
+        <thead><tr><th>${esc(t('st_th_invoice'))}</th><th>${esc(t('po_th_amount'))}</th><th>${esc(t('st_status'))}</th></tr></thead>
+        <tbody>${invRows}</tbody></table></div>
+
+      <div class="sect-h"><h2>${esc(t('sf_settlements'))}</h2></div>
+      <div class="table-wrap"><table class="ptable">
+        <thead><tr><th>${esc(t('po_th_date'))}</th><th>${esc(t('st_breakdown'))}</th><th>${esc(t('st_net'))}</th><th>${esc(t('st_type'))}</th></tr></thead>
+        <tbody>${setRows}</tbody></table></div>
+
+      <div class="sect-h"><h2>${esc(t('sf_payouts'))}</h2></div>
+      <div class="table-wrap"><table class="ptable">
+        <thead><tr><th>${esc(t('po_th_date'))}</th><th>${esc(t('po_th_amount'))}</th><th>${esc(t('po_th_note'))}</th></tr></thead>
+        <tbody>${payRows}</tbody></table></div>`);
   },
 
   // Iade yonetimi (finance). Magaza-odakli akis: admin hakem + para (son onay).

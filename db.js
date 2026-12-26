@@ -205,6 +205,32 @@ db.exec(`
     value      TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
+
+  -- Donemsel mahsuplasma (settlement): bir magazanin bir donemde net hesabi
+  CREATE TABLE IF NOT EXISTS settlements (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    store_id         INTEGER NOT NULL REFERENCES stores(id),
+    period_start     TEXT,
+    period_end       TEXT NOT NULL DEFAULT (datetime('now')),
+    gross_cents      INTEGER NOT NULL DEFAULT 0,  -- satislar toplami (komisyon oncesi)
+    commission_cents INTEGER NOT NULL DEFAULT 0,  -- platform komisyonu
+    refunds_cents    INTEGER NOT NULL DEFAULT 0,  -- musteriye yapilan iadeler
+    net_cents        INTEGER NOT NULL DEFAULT 0,  -- net (+ magazaya odeme, - magaza borclu)
+    type             TEXT NOT NULL DEFAULT 'payout', -- payout | invoice
+    created_at       TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  -- Fatura: net negatifse (magaza platforma borclu) kesilir
+  CREATE TABLE IF NOT EXISTS invoices (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    store_id      INTEGER NOT NULL REFERENCES stores(id),
+    settlement_id INTEGER REFERENCES settlements(id),
+    amount_cents  INTEGER NOT NULL DEFAULT 0,
+    currency      TEXT NOT NULL DEFAULT 'EUR',
+    status        TEXT NOT NULL DEFAULT 'open',   -- open | paid
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    paid_at       TEXT
+  );
 `);
 
 // Odeme saglayici satirlarini garanti et (keyler bos; admin panelden girilir)
@@ -282,6 +308,10 @@ ensureColumn('returns', 'return_carrier', "TEXT DEFAULT ''");   // iade kargo fi
 ensureColumn('returns', 'inspection', "TEXT DEFAULT ''");       // '' | intact | damaged
 ensureColumn('returns', 'seller_note', "TEXT DEFAULT ''");      // satici notu (ret/hasar sebebi)
 ensureColumn('returns', 'ticket_id', 'INTEGER');               // anlasmazlikta acilan tiket
+ensureColumn('returns', 'settled', 'INTEGER DEFAULT 0');       // mahsuplasmada sayildi mi
+ensureColumn('returns', 'settlement_id', 'INTEGER');           // hangi mahsuplasmada
+ensureColumn('seller_orders', 'settlement_id', 'INTEGER');     // hangi mahsuplasmada kapatildi
+ensureColumn('stores', 'settlement_days', "TEXT DEFAULT ''");  // magazanin sectigi kapatma gunleri (CSV, bos=tum izinli gunler)
 // Satici KYC / isletme bilgileri
 ensureColumn('stores', 'company_name', "TEXT DEFAULT ''");
 ensureColumn('stores', 'kbo', "TEXT DEFAULT ''");          // ondernemingsnummer
