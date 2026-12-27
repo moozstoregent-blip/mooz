@@ -31,6 +31,10 @@ module.exports = {
   // Pazaryeri
   commissionRate: 0.10,   // platform komisyonu (%10) - ileride kategori/satici bazli olacak
 
+  // Katalog/offer: teslimat suresi araliklari (levertijd) ve satis ulkeleri
+  deliveryDayOptions: ['1-2', '1-3', '3-5', '5-8', '8-14'],  // is gunu
+  shipCountryOptions: ['NL', 'BE'],                           // satis yapilabilen ulkeler
+
   // Destek tiketi: satici yanit suresi (saat). Asilirsa tiket "gec" isaretlenir.
   ticketSlaHours: 48,
 

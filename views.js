@@ -311,7 +311,7 @@ const pages = {
       ${grid}`);
   },
 
-  product(ctx, { p, agg, reviews, myReview, images }) {
+  product(ctx, { p, agg, reviews, myReview, images, offer }) {
     const t = ctx.t;
     const avg = agg ? agg.avg : 0, count = agg ? agg.n : 0;
     const canMod = ctx.user && ctx.user.role === 'admin' && ctx.hasPerm && ctx.hasPerm('support');
@@ -379,6 +379,13 @@ const pages = {
           ${p.stock > 0
             ? `<form action="/cart/add" method="post"><input type="hidden" name="product_id" value="${p.id}"><button class="btn btn-brand big" type="submit">${esc(t('add_to_cart'))}</button></form>`
             : `<button class="btn btn-brand big" disabled>${esc(t('soldout'))}</button>`}
+          ${offer && (offer.delivery_days || offer.ship_countries) ? `<p class="muted small" style="margin-top:10px">
+            ${offer.delivery_days ? `\u{1F69A} ${esc(t('offer_delivery'))}: ${esc(offer.delivery_days)} ${esc(t('adv_days'))}` : ''}
+            ${offer.ship_countries ? ` · \u{1F30D} ${esc(offer.ship_countries)}` : ''}</p>` : ''}
+          ${offer && offer.eu_resp_name ? `<div class="gpsr-view">
+            <strong>${esc(t('offer_gpsr_title'))}</strong><br>
+            <span class="muted small">${esc(offer.eu_resp_name)}${offer.eu_resp_address ? ' · ' + esc(offer.eu_resp_address) : ''}${offer.eu_resp_email ? ' · ' + esc(offer.eu_resp_email) : ''}</span>
+          </div>` : ''}
         </div>
       </div>
 
@@ -562,52 +569,141 @@ const pages = {
   },
 
   sellerProducts(ctx, { products }) {
-    const rows = products.map(p => `<tr>
-      <td><span class="pemoji">${p.emoji || ''}</span> ${esc(p.name)}</td>
+    const t = ctx.t;
+    const incomplete = products.filter(p => p.offer_status === 'incomplete').length;
+    const rows = products.map(p => {
+      const badge = p.offer_status === 'incomplete'
+        ? `<span class="badge warn">${esc(t('offer_incomplete'))}</span>`
+        : (p.offer_status === 'active' ? `<span class="badge ok">${esc(t('offer_active'))}</span>` : '');
+      const offerAct = p.offer_id
+        ? `<a class="btn btn-light btn-sm" href="/seller/offers/${p.offer_id}/edit">${p.offer_status === 'incomplete' ? esc(t('offer_complete')) : esc(t('offer_edit'))}</a>`
+        : '';
+      return `<tr>
+      <td><span class="pemoji">${p.emoji || ''}</span> ${esc(p.name)}${p.ean && !String(p.ean).startsWith('MOOZ-') ? `<br><span class="muted small">EAN ${esc(p.ean)}</span>` : ''}</td>
       <td>${esc(p.cat_name || '-')}</td>
       <td><strong>${money(p.price_cents, p.currency)}</strong></td>
       <td>${p.stock}</td>
-      <td><form action="/seller/products/${p.id}/delete" method="post" onsubmit="return confirm('Bu urunu sil?')"><button class="link-danger" type="submit">Sil</button></form></td>
-    </tr>`).join('');
+      <td>${badge}</td>
+      <td class="actions">${offerAct}
+        <form action="/seller/products/${p.id}/delete" method="post" style="display:inline" onsubmit="return confirm('Bu urunu sil?')"><button class="link-danger" type="submit">Sil</button></form></td>
+    </tr>`;
+    }).join('');
     return layout(ctx, `
       <div class="panel-head seller">
         <div><h1>Urunlerim</h1><p class="muted">${products.length} urun</p></div>
         <a class="btn btn-brand" href="/seller/products/new">+ Yeni Urun</a>
       </div>
+      ${incomplete ? `<div class="notice warn">${esc(t('offer_incomplete_note').replace('{n}', incomplete))}</div>` : ''}
       ${products.length ? `<div class="table-wrap"><table class="ptable">
-        <thead><tr><th>Urun</th><th>Kategori</th><th>Fiyat</th><th>Stok</th><th></th></tr></thead>
+        <thead><tr><th>Urun</th><th>Kategori</th><th>Fiyat</th><th>Stok</th><th>${esc(t('offer_col_status'))}</th><th></th></tr></thead>
         <tbody>${rows}</tbody></table></div>`
         : '<p class="empty">Henuz urunun yok. <a href="/seller/products/new">Ilk urununu ekle &rarr;</a></p>'}`);
   },
 
-  newProduct(ctx, { cats }) {
+  // Adim 1: EAN kutusu (once EAN, baska alan yok)
+  newProductEan(ctx) {
+    const t = ctx.t;
+    return layout(ctx, `
+      <a class="back" href="/seller/products">&larr; Urunlerim</a>
+      <div class="auth-card">
+        <h1>${esc(t('ean_step_title'))}</h1>
+        <p class="muted">${esc(t('ean_step_desc'))}</p>
+        <form action="/seller/products/lookup" method="post">
+          <label>EAN / barkod</label>
+          <input type="text" name="ean" required placeholder="8712345678901" autofocus inputmode="numeric">
+          <button class="btn btn-brand big" type="submit" style="margin-top:10px">${esc(t('ean_continue'))} &rarr;</button>
+        </form>
+        <p class="muted small" style="margin-top:12px">${esc(t('ean_no_ean'))}
+          <a href="/seller/products/new?ean=NONE-${Date.now()}">${esc(t('ean_no_ean_link'))} &rarr;</a></p>
+      </div>`);
+  },
+
+  // Ortak offer alanlari (GPSR + ulke + teslimat + fiyat/stok/durum) — form ve edit paylasir
+  _offerFields(ctx, o) {
+    const t = ctx.t;
+    o = o || {};
+    const cfg = require('./config');
+    const curSel = o.currency || 'EUR';
+    const cond = o.condition || 'new';
+    const ownC = (o.ship_countries || '').split(',').filter(Boolean);
+    const dd = o.delivery_days || '';
+    const priceVal = o.price_cents ? (o.price_cents / 100).toFixed(2) : '';
+    return `
+      <div class="form-row">
+        <div><label>${esc(t('offer_price'))} *</label><input type="text" name="price" required value="${priceVal}" placeholder="19,99"></div>
+        <div><label>${esc(t('offer_stock'))}</label><input type="number" name="stock" value="${o.stock != null ? o.stock : 1}" min="0"></div>
+        <div><label>${esc(t('offer_condition'))}</label><select name="condition">
+          <option value="new"${cond === 'new' ? ' selected' : ''}>${esc(t('offer_cond_new'))}</option>
+          <option value="used"${cond === 'used' ? ' selected' : ''}>${esc(t('offer_cond_used'))}</option></select></div>
+      </div>
+      <label>${esc(t('offer_countries'))} *</label>
+      <div class="chk-row">
+        ${cfg.shipCountryOptions.map(c => `<label class="chk"><input type="checkbox" name="ship_${c}" value="1"${ownC.includes(c) ? ' checked' : ''}> ${c}</label>`).join('')}
+      </div>
+      <label>${esc(t('offer_delivery'))} *</label>
+      <select name="delivery_days">
+        <option value="">${esc(t('offer_delivery_pick'))}</option>
+        ${cfg.deliveryDayOptions.map(d => `<option value="${d}"${dd === d ? ' selected' : ''}>${d} ${esc(t('adv_days'))}</option>`).join('')}
+      </select>
+      <div class="gpsr-box">
+        <h3>\u{1F6E1}\u{FE0F} ${esc(t('offer_gpsr_title'))}</h3>
+        <p class="muted small">${esc(t('offer_gpsr_desc'))}</p>
+        <label>${esc(t('offer_gpsr_name'))} *</label><input type="text" name="eu_resp_name" value="${esc(o.eu_resp_name || '')}" maxlength="120" placeholder="Orn: Mooz Store BV">
+        <label>${esc(t('offer_gpsr_address'))} *</label><input type="text" name="eu_resp_address" value="${esc(o.eu_resp_address || '')}" maxlength="200" placeholder="Voormuide 60, 9000 Gent, BE">
+        <div class="form-row">
+          <div><label>${esc(t('offer_gpsr_email'))} *</label><input type="email" name="eu_resp_email" value="${esc(o.eu_resp_email || '')}" maxlength="120"></div>
+          <div><label>${esc(t('offer_gpsr_phone'))}</label><input type="text" name="eu_resp_phone" value="${esc(o.eu_resp_phone || '')}" maxlength="40"></div>
+        </div>
+      </div>`;
+  },
+
+  // Adim 2: EAN sonucu — katalogda varsa (A) teklif formu, yoksa (C) yeni urun + teklif
+  newProductForm(ctx, { ean, cat, cats }) {
+    const t = ctx.t;
+    const realEan = ean && !ean.startsWith('NONE-');
+    const common = cat ? `
+      <div class="notice">${esc(t('ean_found'))} <strong>${esc(cat.name)}</strong>${cat.brand ? ' · ' + esc(cat.brand) : ''}</div>
+      <input type="hidden" name="catalog_product_id" value="${cat.id}">` : `
+      <div class="notice warn">${esc(t('ean_not_found'))}</div>
+      <label>${esc(t('offer_name'))} *</label><input type="text" name="name" required placeholder="Orn: Pamuklu Tisort">
+      <label>${esc(t('offer_brand'))}</label><input type="text" name="brand" maxlength="80" placeholder="Orn: Mooz">
+      <label>${esc(t('offer_category'))}</label>
+      <select name="category_id"><option value="">${esc(t('offer_cat_pick'))}</option>
+        ${cats.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select>
+      <label>${esc(t('offer_images'))}</label>
+      <input type="file" name="image_file" accept="image/png,image/jpeg,image/webp,image/gif">
+      <input type="file" name="image_file2" accept="image/png,image/jpeg,image/webp,image/gif" style="margin-top:6px">
+      <input type="file" name="image_file3" accept="image/png,image/jpeg,image/webp,image/gif" style="margin-top:6px">
+      <label>${esc(t('offer_image_url'))}</label><input type="url" name="image_url" placeholder="https://.../resim.jpg">
+      <label>${esc(t('offer_desc'))}</label><textarea name="description" rows="3"></textarea>`;
+    return layout(ctx, `
+      <a class="back" href="/seller/products/new">&larr; ${esc(t('ean_back'))}</a>
+      <div class="auth-card wide">
+        <h1>${esc(cat ? t('ean_add_offer') : t('ean_create_new'))}</h1>
+        <p class="muted small">EAN: <code>${esc(realEan ? ean : t('ean_none'))}</code></p>
+        <form action="/seller/products" method="post" enctype="multipart/form-data">
+          <input type="hidden" name="ean" value="${esc(realEan ? ean : '')}">
+          ${common}
+          <input type="hidden" name="currency" value="EUR">
+          ${pages._offerFields(ctx, null)}
+          <button class="btn btn-brand big" type="submit" style="margin-top:12px">${esc(t('offer_publish'))}</button>
+        </form>
+      </div>`);
+  },
+
+  // Eksik/duzenlenecek offer formu
+  offerEdit(ctx, { o, cp }) {
+    const t = ctx.t;
     return layout(ctx, `
       <a class="back" href="/seller/products">&larr; Urunlerim</a>
       <div class="auth-card wide">
-        <h1>Yeni Urun Ekle</h1>
-        <form action="/seller/products" method="post" enctype="multipart/form-data">
-          <label>Urun adi *</label><input type="text" name="name" required placeholder="Orn: Pamuklu Tisort">
-          <label>Kategori</label>
-          <select name="category_id"><option value="">Secin...</option>
-            ${cats.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}
-          </select>
-          <div class="form-row">
-            <div><label>Fiyat *</label><input type="text" name="price" required placeholder="19,99"></div>
-            <div><label>Para birimi</label><select name="currency"><option value="EUR">EUR (&euro;)</option><option value="TRY">TRY (&#8378;)</option></select></div>
-            <div><label>Stok</label><input type="number" name="stock" value="1" min="0"></div>
-          </div>
-          <label>Gorseller - bilgisayardan foto yukle (ilki ana gorsel, 3 adete kadar)</label>
-          <input type="file" name="image_file" accept="image/png,image/jpeg,image/webp,image/gif">
-          <input type="file" name="image_file2" accept="image/png,image/jpeg,image/webp,image/gif" style="margin-top:6px">
-          <input type="file" name="image_file3" accept="image/png,image/jpeg,image/webp,image/gif" style="margin-top:6px">
-          <p class="muted small" style="margin:4px 0 0">PNG/JPG/WEBP, her biri ~3 MB. Birden fazla foto yukleyebilirsin; ilki urun kartinda gorunur.</p>
-          <label>veya Gorsel linki (URL)</label>
-          <input type="url" name="image_url" placeholder="https://.../resim.jpg">
-          <p class="muted small" style="margin:4px 0 0">Ne foto ne link verirsen asagidaki emoji kullanilir.</p>
-          <label>Gorsel (emoji - foto/link yoksa)</label>
-          <input type="text" name="emoji" value="&#x1F4E6;" maxlength="4" style="width:90px;text-align:center;font-size:20px">
-          <label>Aciklama</label><textarea name="description" rows="3" placeholder="Kisa urun aciklamasi"></textarea>
-          <button class="btn btn-brand big" type="submit">Urunu Yayinla</button>
+        <h1>${esc(t('offer_edit_title'))}</h1>
+        <p class="muted">${esc(cp ? cp.name : '')}${cp && cp.ean && !String(cp.ean).startsWith('MOOZ-') ? ' · EAN ' + esc(cp.ean) : ''}</p>
+        ${o.status === 'incomplete' ? `<div class="notice warn">${esc(t('offer_incomplete_fill'))}</div>` : ''}
+        <form action="/seller/offers/${o.id}/edit" method="post">
+          <input type="hidden" name="currency" value="${esc(o.currency || 'EUR')}">
+          ${pages._offerFields(ctx, o)}
+          <button class="btn btn-brand big" type="submit" style="margin-top:12px">${esc(ctx.t('save'))}</button>
         </form>
       </div>`);
   },

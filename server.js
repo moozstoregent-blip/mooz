@@ -351,7 +351,9 @@ add('GET', '/product/:id', (ctx) => {
   const extraImgs = db.prepare('SELECT url FROM product_images WHERE product_id=? ORDER BY position, id').all(p.id).map(r => r.url);
   const isImg = (u) => /^(https?:\/\/|data:image\/)/i.test(u || '');
   const images = [p.image_url, ...extraImgs].filter(isImg);
-  ctx.send(pages.product(ctx, { p, agg, reviews, myReview, images }));
+  // Bu urunun offer'i (GPSR/teslimat/ulke gosterimi — yasal zorunlu)
+  const offer = db.prepare('SELECT * FROM offers WHERE product_id=? ORDER BY id LIMIT 1').get(p.id);
+  ctx.send(pages.product(ctx, { p, agg, reviews, myReview, images, offer }));
 });
 
 // Yorum / puan ekle (giris yapan herkes, urun basina 1 yorum)
@@ -554,42 +556,137 @@ add('GET', '/seller', (ctx) => {
 
 add('GET', '/seller/products', (ctx) => {
   if (!requireRole(ctx, 'seller')) return;
-  const products = db.prepare(`SELECT p.*, c.name AS cat_name FROM products p
+  const products = db.prepare(`SELECT p.*, c.name AS cat_name,
+      (SELECT o.id FROM offers o WHERE o.product_id=p.id ORDER BY o.id LIMIT 1) AS offer_id,
+      (SELECT o.status FROM offers o WHERE o.product_id=p.id ORDER BY o.id LIMIT 1) AS offer_status,
+      (SELECT cp.ean FROM catalog_products cp WHERE cp.id=p.catalog_product_id) AS ean
+    FROM products p
     LEFT JOIN categories c ON c.id = p.category_id WHERE store_id = ? ORDER BY p.created_at DESC`).all(ctx.myStore.id);
   ctx.title = 'Urunlerim';
   ctx.send(pages.sellerProducts(ctx, { products }));
 });
 
+// --- Offer (teklif) alanlarini form body'sinden oku + dogrula ---
+function parseOffer(ctx) {
+  const b = ctx.body;
+  const price_cents = Math.round(parseFloat(String(b.price || '').replace(',', '.')) * 100) || 0;
+  const stock = parseInt(b.stock, 10) || 0;
+  const condition = b.condition === 'used' ? 'used' : 'new';
+  const countries = config.shipCountryOptions.filter(c => b['ship_' + c]);
+  const ship_countries = countries.join(',');
+  const delivery_days = config.deliveryDayOptions.includes(b.delivery_days) ? b.delivery_days : '';
+  const eu = {
+    name: (b.eu_resp_name || '').trim().slice(0, 120),
+    address: (b.eu_resp_address || '').trim().slice(0, 200),
+    email: (b.eu_resp_email || '').trim().slice(0, 120),
+    phone: (b.eu_resp_phone || '').trim().slice(0, 40),
+  };
+  const errors = [];
+  if (price_cents <= 0) errors.push('price');
+  if (!eu.name || !eu.address || !eu.email) errors.push('gpsr');
+  if (!ship_countries) errors.push('country');
+  if (!delivery_days) errors.push('delivery');
+  return { price_cents, stock, condition, ship_countries, delivery_days, eu, errors };
+}
+
+// EAN-oncelikli ekleme: Adim 1 = EAN kutusu; ?ean= verilince lookup + form (A/C)
 add('GET', '/seller/products/new', (ctx) => {
   if (!requireRole(ctx, 'seller')) return;
-  ctx.title = 'Yeni Urun';
-  ctx.send(pages.newProduct(ctx, { cats: allCategories() }));
+  const ean = (ctx.query.ean || '').trim().slice(0, 32);
+  if (!ean) { ctx.title = ctx.t('ean_step_title'); return ctx.send(pages.newProductEan(ctx)); }
+  // Katalogda bu EAN var mi? (placeholder MOOZ-* disinda gercek eslesme)
+  const cat = db.prepare('SELECT * FROM catalog_products WHERE ean=?').get(ean);
+  ctx.title = ctx.t('ean_form_title');
+  ctx.send(pages.newProductForm(ctx, { ean, cat, cats: allCategories() }));
+});
+
+// EAN kutusundan devam (GET lookup'a yonlendir)
+add('POST', '/seller/products/lookup', (ctx) => {
+  if (!requireRole(ctx, 'seller')) return;
+  const ean = (ctx.body.ean || '').trim().slice(0, 32);
+  if (!ean) { ctx.flashMsg(ctx.t('ean_fl_need')); return ctx.redirect('/seller/products/new'); }
+  ctx.redirect('/seller/products/new?ean=' + encodeURIComponent(ean));
 });
 
 add('POST', '/seller/products', (ctx) => {
   if (!requireRole(ctx, 'seller')) return;
   const b = ctx.body;
-  if (!b.name || !b.price) { ctx.flashMsg(ctx.t('fl_product_req')); return ctx.redirect('/seller/products/new'); }
-  const cents = Math.round(parseFloat(String(b.price).replace(',', '.')) * 100) || 0;
-  // Birden fazla gorsel: 3 dosya alani + 1 URL. Ilki birincil (karttaki), kalani galeri.
+  const ean = (b.ean || '').trim().slice(0, 32);
+  const offer = parseOffer(ctx);
+  // Katalog urununu bul (A) ya da olustur (C)
+  let cat = b.catalog_product_id ? db.prepare('SELECT * FROM catalog_products WHERE id=?').get(b.catalog_product_id) : null;
+  if (!cat && ean) cat = db.prepare('SELECT * FROM catalog_products WHERE ean=?').get(ean);
+  const isNew = !cat;
+  // C durumu: yeni urun -> ad zorunlu
+  if (isNew && !b.name) offer.errors.push('name');
+  if (offer.errors.length) {
+    ctx.flashMsg(ctx.t('offer_fl_missing') + ' (' + offer.errors.join(', ') + ')');
+    return ctx.redirect('/seller/products/new?ean=' + encodeURIComponent(ean || ''));
+  }
+  const cur = config.currencies.includes(b.currency) ? b.currency : config.defaultCurrency;
+  // Gorseller (C icin; A'da katalog gorseli kullanilir)
   const imgs = [];
-  ['file_image_file', 'file_image_file2', 'file_image_file3'].forEach(k => {
-    if ((b[k] || '').startsWith('data:image/')) imgs.push(b[k]);
-  });
+  ['file_image_file', 'file_image_file2', 'file_image_file3'].forEach(k => { if ((b[k] || '').startsWith('data:image/')) imgs.push(b[k]); });
   const urlImg = (b.image_url || '').trim();
   if (/^https?:\/\//i.test(urlImg)) imgs.push(urlImg);
-  const imageUrl = imgs[0] || '';
-  const info = db.prepare(`INSERT INTO products (store_id,category_id,name,description,price_cents,currency,emoji,stock,image_url)
-    VALUES (?,?,?,?,?,?,?,?,?)`).run(
-    ctx.myStore.id, b.category_id || null, b.name, b.description || '', cents,
-    config.currencies.includes(b.currency) ? b.currency : config.defaultCurrency,
-    b.emoji || '\u{1F4E6}', parseInt(b.stock) || 0, imageUrl);
+
+  let catId, name, categoryId, description, imageUrl, emoji;
+  if (cat) {
+    // A) var olana katil — ortak bilgi katalogdan
+    catId = cat.id; name = cat.name; categoryId = cat.category_id;
+    description = cat.description || ''; imageUrl = cat.image_url || ''; emoji = '\u{1F4E6}';
+  } else {
+    // C) yeni katalog kaydi
+    name = b.name; categoryId = b.category_id || null; description = b.description || '';
+    imageUrl = imgs[0] || ''; emoji = b.emoji || '\u{1F4E6}';
+    const eanFinal = ean || null; // bos ise sonra backfill MOOZ-* verir (ama bu akista ean bekleriz)
+    catId = Number(db.prepare(`INSERT INTO catalog_products (ean, name, brand, description, category_id, image_url, source)
+      VALUES (?,?,?,?,?,?, 'manual')`).run(eanFinal, name, (b.brand || '').trim().slice(0, 80), description, categoryId, imageUrl).lastInsertRowid);
+  }
+  // GUVENLI KATMAN: listeleme/sepet icin products satiri (catalog'a koprulu)
+  const info = db.prepare(`INSERT INTO products (store_id,category_id,name,description,price_cents,currency,emoji,stock,image_url,catalog_product_id)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`).run(
+    ctx.myStore.id, categoryId, name, description, offer.price_cents, cur, emoji, offer.stock, imageUrl, catId);
   const pid = Number(info.lastInsertRowid);
-  // Ek gorselleri galeri tablosuna kaydet (birincil haric)
-  const insImg = db.prepare('INSERT INTO product_images (product_id,url,position) VALUES (?,?,?)');
-  imgs.slice(1).forEach((u, i) => insImg.run(pid, u, i + 1));
-  if (db.backfillCatalog) db.backfillCatalog(); // GUVENLI KATMAN: yeni urune catalog_product + offer koprule
+  if (isNew && imgs.length > 1) {
+    const insImg = db.prepare('INSERT INTO product_images (product_id,url,position) VALUES (?,?,?)');
+    imgs.slice(1).forEach((u, i) => insImg.run(pid, u, i + 1));
+  }
+  // Offer (GPSR/ulke/teslimat dolu -> active)
+  db.prepare(`INSERT INTO offers (catalog_product_id, store_id, product_id, price_cents, currency, stock, condition, ship_countries, delivery_days, eu_resp_name, eu_resp_address, eu_resp_email, eu_resp_phone, status)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'active')`).run(
+    catId, ctx.myStore.id, pid, offer.price_cents, cur, offer.stock, offer.condition,
+    offer.ship_countries, offer.delivery_days, offer.eu.name, offer.eu.address, offer.eu.email, offer.eu.phone);
   ctx.flashMsg(ctx.t('fl_product_added'));
+  ctx.redirect('/seller/products');
+});
+
+// --- Eksik (incomplete) offer'i tamamla / duzenle ---
+add('GET', '/seller/offers/:id/edit', (ctx) => {
+  if (!requireRole(ctx, 'seller')) return;
+  const o = db.prepare('SELECT * FROM offers WHERE id=? AND store_id=?').get(ctx.params.id, ctx.myStore ? ctx.myStore.id : 0);
+  if (!o) { ctx.flashMsg(ctx.t('offer_fl_notfound')); return ctx.redirect('/seller/products'); }
+  const cp = db.prepare('SELECT name, ean FROM catalog_products WHERE id=?').get(o.catalog_product_id);
+  ctx.title = ctx.t('offer_edit_title');
+  ctx.send(pages.offerEdit(ctx, { o, cp }));
+});
+
+add('POST', '/seller/offers/:id/edit', (ctx) => {
+  if (!requireRole(ctx, 'seller')) return;
+  const o = db.prepare('SELECT * FROM offers WHERE id=? AND store_id=?').get(ctx.params.id, ctx.myStore ? ctx.myStore.id : 0);
+  if (!o) { ctx.flashMsg(ctx.t('offer_fl_notfound')); return ctx.redirect('/seller/products'); }
+  const offer = parseOffer(ctx);
+  if (offer.errors.length) {
+    ctx.flashMsg(ctx.t('offer_fl_missing') + ' (' + offer.errors.join(', ') + ')');
+    return ctx.redirect('/seller/offers/' + o.id + '/edit');
+  }
+  db.prepare(`UPDATE offers SET price_cents=?, stock=?, condition=?, ship_countries=?, delivery_days=?,
+    eu_resp_name=?, eu_resp_address=?, eu_resp_email=?, eu_resp_phone=?, status='active' WHERE id=?`).run(
+    offer.price_cents, offer.stock, offer.condition, offer.ship_countries, offer.delivery_days,
+    offer.eu.name, offer.eu.address, offer.eu.email, offer.eu.phone, o.id);
+  // Fiyat/stok legacy products ile tutarli kalsin (guvenli katman)
+  if (o.product_id) db.prepare('UPDATE products SET price_cents=?, stock=? WHERE id=?').run(offer.price_cents, offer.stock, o.product_id);
+  ctx.flashMsg(ctx.t('offer_fl_saved'));
   ctx.redirect('/seller/products');
 });
 
