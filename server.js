@@ -623,6 +623,26 @@ add('POST', '/seller/products', (ctx) => {
     ctx.flashMsg(ctx.t('offer_fl_missing') + ' (' + offer.errors.join(', ') + ')');
     return ctx.redirect('/seller/products/new?ean=' + encodeURIComponent(ean || ''));
   }
+  // --- KISITLI MARKA ENGELI (gated brand) ---
+  // A) mevcut katalog kisitliysa: sadece marka sahibi teklif ekleyebilir
+  if (cat && cat.restricted_brand_id) {
+    const br = db.prepare('SELECT name, owner_store_id FROM brands WHERE id=?').get(cat.restricted_brand_id);
+    if (br && br.owner_store_id !== ctx.myStore.id) {
+      ctx.flashMsg(ctx.t('brand_fl_blocked').replace('{brand}', br.name));
+      return ctx.redirect('/seller/products');
+    }
+  }
+  // C) yeni urunun markasi onayli/kisitli bir markaya esitse ve sahibi degilsen engelle
+  if (isNew) {
+    const brandName = (b.brand || '').trim();
+    if (brandName) {
+      const ab = db.prepare("SELECT name, owner_store_id FROM brands WHERE lower(name)=lower(?) AND status='approved'").get(brandName);
+      if (ab && ab.owner_store_id !== ctx.myStore.id) {
+        ctx.flashMsg(ctx.t('brand_fl_blocked').replace('{brand}', ab.name));
+        return ctx.redirect('/seller/products/new?ean=' + encodeURIComponent(ean || ''));
+      }
+    }
+  }
   const cur = config.currencies.includes(b.currency) ? b.currency : config.defaultCurrency;
   // Gorseller (C icin; A'da katalog gorseli kullanilir)
   const imgs = [];
@@ -640,8 +660,11 @@ add('POST', '/seller/products', (ctx) => {
     name = b.name; categoryId = b.category_id || null; description = b.description || '';
     imageUrl = imgs[0] || ''; emoji = b.emoji || '\u{1F4E6}';
     const eanFinal = ean || null; // bos ise sonra backfill MOOZ-* verir (ama bu akista ean bekleriz)
-    catId = Number(db.prepare(`INSERT INTO catalog_products (ean, name, brand, description, category_id, image_url, source)
-      VALUES (?,?,?,?,?,?, 'manual')`).run(eanFinal, name, (b.brand || '').trim().slice(0, 80), description, categoryId, imageUrl).lastInsertRowid);
+    const brandName = (b.brand || '').trim().slice(0, 80);
+    // Marka onaylanmis ve bana aitse -> katalog kisitli olarak isaretlenir (baskalari teklif ekleyemez)
+    const myBrand = brandName ? db.prepare("SELECT id FROM brands WHERE lower(name)=lower(?) AND status='approved' AND owner_store_id=?").get(brandName, ctx.myStore.id) : null;
+    catId = Number(db.prepare(`INSERT INTO catalog_products (ean, name, brand, description, category_id, image_url, source, restricted_brand_id)
+      VALUES (?,?,?,?,?,?, 'manual', ?)`).run(eanFinal, name, brandName, description, categoryId, imageUrl, myBrand ? myBrand.id : null).lastInsertRowid);
   }
   // GUVENLI KATMAN: listeleme/sepet icin products satiri (catalog'a koprulu)
   const info = db.prepare(`INSERT INTO products (store_id,category_id,name,description,price_cents,currency,emoji,stock,image_url,catalog_product_id)
@@ -688,6 +711,28 @@ add('POST', '/seller/offers/:id/edit', (ctx) => {
   if (o.product_id) db.prepare('UPDATE products SET price_cents=?, stock=? WHERE id=?').run(offer.price_cents, offer.stock, o.product_id);
   ctx.flashMsg(ctx.t('offer_fl_saved'));
   ctx.redirect('/seller/products');
+});
+
+// --- Marka kaydi (satici tarafi) — kisitli marka basvurusu ---
+add('GET', '/seller/brands', (ctx) => {
+  if (!requireRole(ctx, 'seller')) return;
+  if (!ctx.myStore) { ctx.flashMsg(ctx.t('fl_store_notfound')); return ctx.redirect('/seller'); }
+  const rows = db.prepare('SELECT * FROM brands WHERE owner_store_id=? ORDER BY id DESC').all(ctx.myStore.id);
+  ctx.title = ctx.t('brand_title');
+  ctx.send(pages.sellerBrands(ctx, { rows }));
+});
+
+add('POST', '/seller/brands', (ctx) => {
+  if (!requireRole(ctx, 'seller')) return;
+  if (!ctx.myStore) { ctx.flashMsg(ctx.t('fl_store_notfound')); return ctx.redirect('/seller'); }
+  const name = (ctx.body.name || '').trim().slice(0, 80);
+  if (!name) { ctx.flashMsg(ctx.t('brand_fl_need_name')); return ctx.redirect('/seller/brands'); }
+  // Ayni isim onayli/baska magazaya aitse basvuru alinmaz
+  const exists = db.prepare("SELECT 1 FROM brands WHERE lower(name)=lower(?) AND status IN ('approved','pending')").get(name);
+  if (exists) { ctx.flashMsg(ctx.t('brand_fl_taken')); return ctx.redirect('/seller/brands'); }
+  db.prepare("INSERT INTO brands (name, owner_store_id, status) VALUES (?,?, 'pending')").run(name, ctx.myStore.id);
+  ctx.flashMsg(ctx.t('brand_fl_applied'));
+  ctx.redirect('/seller/brands');
 });
 
 add('POST', '/seller/store', (ctx) => {
@@ -1037,6 +1082,60 @@ add('GET', '/admin/catalog', (ctx) => {
   };
   ctx.title = ctx.t('cat_title');
   ctx.send(pages.adminCatalog(ctx, { rows, stats }));
+});
+
+// --- Admin marka yonetimi (staff) — basvuru onay/ret ---
+add('GET', '/admin/brands', (ctx) => {
+  if (!requirePerm(ctx, 'staff')) return;
+  const rows = db.prepare(`SELECT b.*, s.name AS store_name,
+      (SELECT COUNT(*) FROM catalog_products cp WHERE cp.restricted_brand_id=b.id) AS gated_count
+      FROM brands b LEFT JOIN stores s ON s.id=b.owner_store_id
+      ORDER BY CASE b.status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, b.id DESC`).all();
+  ctx.title = ctx.t('brand_admin_title');
+  ctx.send(pages.adminBrands(ctx, { rows }));
+});
+
+// Markayi onayla -> status approved + ayni isimli mevcut katalog urunlerini kisitla (retro)
+add('POST', '/admin/brands/:id/approve', (ctx) => {
+  if (!requirePerm(ctx, 'staff')) return;
+  const br = db.prepare('SELECT * FROM brands WHERE id=?').get(ctx.params.id);
+  if (!br || br.status !== 'pending') { ctx.flashMsg(ctx.t('brand_fl_notpending')); return ctx.redirect('/admin/brands'); }
+  const conflict = db.prepare("SELECT id FROM brands WHERE lower(name)=lower(?) AND status='approved' AND id<>?").get(br.name, br.id);
+  if (conflict) { ctx.flashMsg(ctx.t('brand_fl_taken')); return ctx.redirect('/admin/brands'); }
+  let n;
+  db.exec('BEGIN');
+  try {
+    db.prepare("UPDATE brands SET status='approved' WHERE id=?").run(br.id);
+    // Bu markaya ait (ad eslesen) kisitsiz katalog urunlerini bu markayla kisitla
+    n = db.prepare("UPDATE catalog_products SET restricted_brand_id=? WHERE lower(brand)=lower(?) AND restricted_brand_id IS NULL").run(br.id, br.name).changes;
+    db.exec('COMMIT');
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  }
+  ctx.flashMsg(ctx.t('brand_fl_approved').replace('{n}', n));
+  ctx.redirect('/admin/brands');
+});
+
+// Markayi reddet
+add('POST', '/admin/brands/:id/reject', (ctx) => {
+  if (!requirePerm(ctx, 'staff')) return;
+  const br = db.prepare('SELECT * FROM brands WHERE id=?').get(ctx.params.id);
+  if (br && br.status === 'pending') db.prepare("UPDATE brands SET status='rejected' WHERE id=?").run(br.id);
+  ctx.flashMsg(ctx.t('brand_fl_rejected'));
+  ctx.redirect('/admin/brands');
+});
+
+// Marka kisitlamasini kaldir (onayliyi geri al + katalog kisitlarini sok)
+add('POST', '/admin/brands/:id/revoke', (ctx) => {
+  if (!requirePerm(ctx, 'staff')) return;
+  const br = db.prepare('SELECT * FROM brands WHERE id=?').get(ctx.params.id);
+  if (br && br.status === 'approved') {
+    db.prepare('UPDATE catalog_products SET restricted_brand_id=NULL WHERE restricted_brand_id=?').run(br.id);
+    db.prepare("UPDATE brands SET status='rejected' WHERE id=?").run(br.id);
+  }
+  ctx.flashMsg(ctx.t('brand_fl_revoked'));
+  ctx.redirect('/admin/brands');
 });
 
 // Satici: finans / ekstre (mahsuplasma + fatura + odeme gecmisi)

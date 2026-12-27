@@ -530,6 +530,7 @@ const pages = {
         <a class="btn btn-ghost nav-badge-wrap" href="/seller/returns">${esc(t('rt_nav'))}${ctx.openReturns ? `<span class="nav-badge">${ctx.openReturns}</span>` : ''}</a>
         <a class="btn btn-ghost" href="/seller/finance">${esc(t('sf_nav'))}</a>
         <a class="btn btn-ghost" href="/seller/ads">${esc(t('adv_nav'))}</a>
+        <a class="btn btn-ghost" href="/seller/brands">${esc(t('brand_nav'))}</a>
         ${store.status === 'active' ? `<a class="btn btn-ghost" href="/store/${esc(store.slug)}">${esc(t('sp_view_store'))}</a>` : ''}
       </div>
       <div class="auth-card" style="max-width:none;margin:18px 0 0">
@@ -714,6 +715,7 @@ const pages = {
     const navLinks = [];
     if (ctx.hasPerm('staff')) navLinks.push(`<a class="btn btn-light" href="/admin/staff">${esc(t('ad_nav_staff'))}</a>`);
     if (ctx.hasPerm('staff')) navLinks.push(`<a class="btn btn-light" href="/admin/catalog">${esc(t('cat_nav'))}</a>`);
+    if (ctx.hasPerm('staff')) navLinks.push(`<a class="btn btn-light" href="/admin/brands">${esc(t('brand_admin_nav'))}</a>`);
     if (ctx.hasPerm('marketing')) navLinks.push(`<a class="btn btn-light" href="/admin/coupons">${esc(t('ad_nav_coupons'))}</a>`);
     if (ctx.hasPerm('marketing')) navLinks.push(`<a class="btn btn-light" href="/admin/ads">${esc(t('adv_admin_nav'))}</a>`);
     if (ctx.hasPerm('finance')) navLinks.push(`<a class="btn btn-light" href="/admin/payments">${esc(t('pay_nav'))}</a>`);
@@ -1218,6 +1220,63 @@ const pages = {
       </div>
       <div class="table-wrap"><table class="ptable">
         <thead><tr><th>${esc(t('cat_col_ean'))}</th><th>${esc(t('cat_col_name'))}</th><th>${esc(t('cat_col_cat'))}</th><th>${esc(t('cat_col_sellers'))}</th><th>${esc(t('cat_col_offers'))}</th></tr></thead>
+        <tbody>${body}</tbody></table></div>`);
+  },
+
+  // ===== MARKA KAYDI =====
+  brandBadge(ctx, st) {
+    const t = ctx.t;
+    const map = { pending: ['warn', 'brand_st_pending'], approved: ['ok', 'brand_st_approved'], rejected: ['off', 'brand_st_rejected'] };
+    const m = map[st] || map.pending;
+    return `<span class="badge ${m[0]}">${esc(t(m[1]))}</span>`;
+  },
+
+  // Satici: marka basvurularim
+  sellerBrands(ctx, { rows }) {
+    const t = ctx.t;
+    const back = `<a class="back" href="/seller">&larr; ${esc(t('seller_panel'))}</a>`;
+    const body = rows.length ? rows.map(b => `<tr>
+      <td><strong>${esc(b.name)}</strong></td>
+      <td>${pages.brandBadge(ctx, b.status)}</td>
+      <td class="small muted">${esc((b.created_at || '').slice(0, 10))}</td></tr>`).join('')
+      : `<tr><td colspan="3" class="muted">${esc(t('brand_none'))}</td></tr>`;
+    return layout(ctx, `
+      ${back}
+      <div class="panel-head seller"><div><h1>${esc(t('brand_title'))}</h1><p class="muted">${esc(t('brand_sub'))}</p></div></div>
+      <div class="notice">${esc(t('brand_info'))}</div>
+      <div class="auth-card" style="max-width:none">
+        <h3>${esc(t('brand_apply'))}</h3>
+        <form action="/seller/brands" method="post" style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap">
+          <div style="flex:1;min-width:200px"><label>${esc(t('brand_name'))}</label><input name="name" required maxlength="80" placeholder="Orn: Bambi Bet"></div>
+          <button class="btn btn-brand" type="submit">${esc(t('brand_apply_btn'))}</button>
+        </form>
+      </div>
+      <div class="table-wrap"><table class="ptable">
+        <thead><tr><th>${esc(t('brand_name'))}</th><th>${esc(t('st_status'))}</th><th>${esc(t('po_th_date'))}</th></tr></thead>
+        <tbody>${body}</tbody></table></div>`);
+  },
+
+  // Admin: marka basvurulari
+  adminBrands(ctx, { rows }) {
+    const t = ctx.t;
+    const body = rows.length ? rows.map(b => `<tr>
+      <td><strong>${esc(b.name)}</strong></td>
+      <td>${esc(b.store_name || '—')}</td>
+      <td>${pages.brandBadge(ctx, b.status)}</td>
+      <td style="text-align:center">${b.gated_count || 0}</td>
+      <td class="actions">${b.status === 'pending'
+        ? `<form action="/admin/brands/${b.id}/approve" method="post" style="display:inline"><button class="btn btn-brand" type="submit">${esc(t('brand_approve'))}</button></form>
+           <form action="/admin/brands/${b.id}/reject" method="post" style="display:inline" onsubmit="return confirm('${esc(t('brand_confirm_reject'))}')"><button class="link-danger" type="submit">${esc(t('brand_reject'))}</button></form>`
+        : b.status === 'approved'
+        ? `<form action="/admin/brands/${b.id}/revoke" method="post" onsubmit="return confirm('${esc(t('brand_confirm_revoke'))}')"><button class="link-danger" type="submit">${esc(t('brand_revoke'))}</button></form>`
+        : ''}</td></tr>`).join('')
+      : `<tr><td colspan="5" class="muted">${esc(t('brand_none'))}</td></tr>`;
+    return layout(ctx, `
+      <div class="panel-head admin"><div><h1>${esc(t('brand_admin_title'))}</h1><p class="muted">${esc(t('brand_admin_sub'))}</p></div>
+        <a class="btn btn-light" href="/admin">&larr; ${esc(t('st_back'))}</a></div>
+      <div class="notice">${esc(t('brand_admin_info'))}</div>
+      <div class="table-wrap"><table class="ptable">
+        <thead><tr><th>${esc(t('brand_name'))}</th><th>${esc(t('th_store'))}</th><th>${esc(t('st_status'))}</th><th>${esc(t('brand_gated'))}</th><th>${esc(t('th_action'))}</th></tr></thead>
         <tbody>${body}</tbody></table></div>`);
   },
 
