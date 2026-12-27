@@ -160,6 +160,8 @@ function buildCtx(req, res) {
     ? cookies.mooz_lang
     : (detectLang(req.headers['accept-language']) || config.defaultLang);
   const displayCur = config.currencies.includes(cookies.mooz_cur) ? cookies.mooz_cur : config.defaultCurrency;
+  // Alici ulkesi (Buy Box + urun gorunurlugu). Cookie ile; varsayilan ilk secenek.
+  const country = config.shipCountryOptions.includes(cookies.mooz_country) ? cookies.mooz_country : config.shipCountryOptions[0];
 
   // Magaza alt alan adi mi? (<slug>.localhost / <slug>.mooz.store)
   const hostSlug = storeSlugFromHost(req.headers.host);
@@ -172,7 +174,7 @@ function buildCtx(req, res) {
 
   return {
     req, res, user, myStore, flash, cartCount,
-    lang, displayCur, storeSite, mainSiteUrl,
+    lang, displayCur, country, storeSite, mainSiteUrl,
     t: (key) => i18n.t(lang, key),
     price: (cents, cur) => H.money(H.convert(cents, cur || config.defaultCurrency, displayCur), displayCur),
     categories: allCategories(),
@@ -250,7 +252,8 @@ function requireLogin(ctx) {
 // Sepet satirlari (urun + satici bilgisiyle)
 function cartRows(userId) {
   return db.prepare(`SELECT ci.qty, p.id, p.name, p.price_cents, p.currency, p.emoji, p.stock, p.image_url,
-    s.id AS store_id, s.name AS store_name, s.slug AS store_slug, s.status AS store_status
+    s.id AS store_id, s.name AS store_name, s.slug AS store_slug, s.status AS store_status,
+    (SELECT ship_countries FROM offers o WHERE o.product_id=p.id ORDER BY o.id LIMIT 1) AS ship_countries
     FROM cart_items ci
     JOIN products p ON p.id = ci.product_id
     JOIN stores s ON s.id = p.store_id
@@ -270,6 +273,7 @@ add('GET', '/', (ctx) => {
   // Magaza alt alan adindaysak: sadece o magazanin kendi vitrini
   if (ctx.storeSite) {
     let s2 = `SELECT p.*, c.slug AS cat_slug,
+      (SELECT ship_countries FROM offers o WHERE o.product_id = p.id ORDER BY o.id LIMIT 1) AS ship_countries,
       (SELECT COUNT(*) FROM reviews WHERE product_id = p.id) AS rating_count,
       (SELECT COALESCE(AVG(rating),0) FROM reviews WHERE product_id = p.id) AS rating_avg
       FROM products p
@@ -278,7 +282,7 @@ add('GET', '/', (ctx) => {
     if (activeCat) { s2 += ' AND c.slug = ?'; a2.push(activeCat); }
     if (q) { s2 += ' AND p.name LIKE ?'; a2.push('%' + q + '%'); }
     s2 += ' ORDER BY p.created_at DESC';
-    const prods = db.prepare(s2).all(...a2);
+    const prods = db.prepare(s2).all(...a2).filter(p => offerOpenToCountry(p.ship_countries, ctx.country));
     ctx.title = ctx.storeSite.name;
     return ctx.send(pages.storeHome(ctx, { store: ctx.storeSite, products: prods, activeCat, q }));
   }
@@ -292,6 +296,7 @@ add('GET', '/', (ctx) => {
   const maxV = isFinite(maxRaw) && maxRaw > 0 ? maxRaw : null;
 
   let sql = `SELECT p.*, s.name AS store_name, s.slug AS store_slug, c.slug AS cat_slug,
+    (SELECT ship_countries FROM offers o WHERE o.product_id = p.id ORDER BY o.id LIMIT 1) AS ship_countries,
     (SELECT COUNT(*) FROM reviews WHERE product_id = p.id) AS rating_count,
     (SELECT COALESCE(AVG(rating),0) FROM reviews WHERE product_id = p.id) AS rating_avg
     FROM products p JOIN stores s ON s.id = p.store_id AND s.status='active'
@@ -307,6 +312,27 @@ add('GET', '/', (ctx) => {
   if (minV !== null) products = products.filter(p => p._disp >= Math.round(minV * 100));
   if (maxV !== null) products = products.filter(p => p._disp <= Math.round(maxV * 100));
 
+  // --- Alici ulkesi gorunurlugu: offer o ulkeye kapaliysa gizle (bos ship_countries = her yere acik) ---
+  products = products.filter(p => offerOpenToCountry(p.ship_countries, ctx.country));
+
+  // --- BUY BOX tekillestirme: ayni katalog urununun birden cok satici teklifi -> kazanan (stokta + en ucuz) ---
+  const groups = new Map();
+  for (const p of products) {
+    const key = p.catalog_product_id ? ('c' + p.catalog_product_id) : ('p' + p.id);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(p);
+  }
+  products = [];
+  for (const grp of groups.values()) {
+    if (grp.length === 1) { grp[0]._otherSellers = 0; products.push(grp[0]); continue; }
+    const inStock = grp.filter(p => p.stock > 0);
+    const pool = inStock.length ? inStock : grp;
+    pool.sort((a, b) => a._disp - b._disp || a.id - b.id);
+    const winner = pool[0];
+    winner._otherSellers = grp.length - 1;  // "diger saticilar" sayisi
+    products.push(winner);
+  }
+
   const sorters = {
     new: (a, b) => b.id - a.id,
     price_asc: (a, b) => a._disp - b._disp,
@@ -318,7 +344,8 @@ add('GET', '/', (ctx) => {
 
   // --- Sponsorlu urun enjeksiyonu ( en uste, "Sponsorlu" rozetiyle) ---
   expireAds();
-  let sponsored = activeSponsoredProducts(activeCat);
+  let sponsored = activeSponsoredProducts(activeCat)
+    .filter(p => offerOpenToCountry(p.ship_countries, ctx.country));
   if (q) { const ql = q.toLowerCase(); sponsored = sponsored.filter(p => (p.name || '').toLowerCase().includes(ql)); }
   if (sponsored.length) {
     const spIds = new Set(sponsored.map(p => p.id));
@@ -353,7 +380,17 @@ add('GET', '/product/:id', (ctx) => {
   const images = [p.image_url, ...extraImgs].filter(isImg);
   // Bu urunun offer'i (GPSR/teslimat/ulke gosterimi — yasal zorunlu)
   const offer = db.prepare('SELECT * FROM offers WHERE product_id=? ORDER BY id LIMIT 1').get(p.id);
-  ctx.send(pages.product(ctx, { p, agg, reviews, myReview, images, offer }));
+  if (offer && !offerOpenToCountry(offer.ship_countries, ctx.country)) {
+    const alternative = buyBoxOffer(p.catalog_product_id, ctx.country);
+    if (alternative) return ctx.redirect('/product/' + alternative.product_id);
+    ctx.title = 'Bulunamadi';
+    return ctx.send(pages.notFound(ctx), 404);
+  }
+  // Buy Box: bu katalog urununun kazanan teklifi + diger saticilar (alici ulkesine gore)
+  const winner = buyBoxOffer(p.catalog_product_id, ctx.country);
+  const others = offersForCatalog(p.catalog_product_id, ctx.country).filter(o => o.pid !== p.id);
+  const isWinner = winner && offer && winner.id === offer.id;
+  ctx.send(pages.product(ctx, { p, agg, reviews, myReview, images, offer, winner, others, isWinner }));
 });
 
 // Yorum / puan ekle (giris yapan herkes, urun basina 1 yorum)
@@ -393,12 +430,14 @@ add('POST', '/favorites/toggle', (ctx) => {
 add('GET', '/favorites', (ctx) => {
   if (!requireLogin(ctx)) return;
   const products = db.prepare(`SELECT p.*, s.name AS store_name, s.slug AS store_slug,
+    (SELECT ship_countries FROM offers o WHERE o.product_id = p.id ORDER BY o.id LIMIT 1) AS ship_countries,
     (SELECT COUNT(*) FROM reviews WHERE product_id = p.id) AS rating_count,
     (SELECT COALESCE(AVG(rating),0) FROM reviews WHERE product_id = p.id) AS rating_avg
     FROM favorites f
     JOIN products p ON p.id = f.product_id
     JOIN stores s ON s.id = p.store_id AND s.status='active'
-    WHERE f.user_id = ? ORDER BY f.created_at DESC`).all(ctx.user.id);
+    WHERE f.user_id = ? ORDER BY f.created_at DESC`).all(ctx.user.id)
+    .filter(p => offerOpenToCountry(p.ship_countries, ctx.country));
   ctx.title = 'Favorilerim';
   ctx.send(pages.favorites(ctx, { products }));
 });
@@ -407,9 +446,11 @@ add('GET', '/store/:slug', (ctx) => {
   const store = db.prepare("SELECT * FROM stores WHERE slug = ? AND status='active'").get(ctx.params.slug);
   if (!store) { ctx.title = 'Magaza bulunamadi'; return ctx.send(pages.notFound(ctx), 404); }
   const products = db.prepare(`SELECT p.*,
+    (SELECT ship_countries FROM offers o WHERE o.product_id = p.id ORDER BY o.id LIMIT 1) AS ship_countries,
     (SELECT COUNT(*) FROM reviews WHERE product_id = p.id) AS rating_count,
     (SELECT COALESCE(AVG(rating),0) FROM reviews WHERE product_id = p.id) AS rating_avg
-    FROM products p WHERE p.store_id = ? ORDER BY p.created_at DESC`).all(store.id);
+    FROM products p WHERE p.store_id = ? ORDER BY p.created_at DESC`).all(store.id)
+    .filter(p => offerOpenToCountry(p.ship_countries, ctx.country));
   ctx.title = store.name;
   ctx.send(pages.store(ctx, { store, products }));
 });
@@ -524,6 +565,14 @@ add('POST', '/prefs', (ctx) => {
   ctx.redirect(ref.startsWith('http') ? ref : '/');
 });
 
+// Alici ulkesi secimi (NL/BE) — Buy Box + gorunurluk
+add('POST', '/country', (ctx) => {
+  if (config.shipCountryOptions.includes(ctx.body.country))
+    ctx.setCookie('mooz_country=' + ctx.body.country + '; Path=/; Max-Age=31536000');
+  const ref = ctx.req.headers.referer || '';
+  ctx.redirect(ref.startsWith('http') ? ref : '/');
+});
+
 // --- Satici ---
 add('GET', '/seller', (ctx) => {
   if (!requireRole(ctx, 'seller')) return;
@@ -562,6 +611,15 @@ add('GET', '/seller/products', (ctx) => {
       (SELECT cp.ean FROM catalog_products cp WHERE cp.id=p.catalog_product_id) AS ean
     FROM products p
     LEFT JOIN categories c ON c.id = p.category_id WHERE store_id = ? ORDER BY p.created_at DESC`).all(ctx.myStore.id);
+  // Koopblok (Buy Box): bu urunun teklifi, katalogda kazanan mi? Hangi ulkede?
+  for (const p of products) {
+    p.buybox = false; p.buybox_country = '';
+    if (!p.catalog_product_id) continue;
+    for (const c of config.shipCountryOptions) {
+      const w = buyBoxOffer(p.catalog_product_id, c);
+      if (w && w.store_id === ctx.myStore.id && w.product_id === p.id) { p.buybox = true; p.buybox_country += (p.buybox_country ? ' ' : '') + c; }
+    }
+  }
   ctx.title = 'Urunlerim';
   ctx.send(pages.sellerProducts(ctx, { products }));
 });
@@ -1170,9 +1228,45 @@ function expireAds() {
   db.prepare("UPDATE ads SET status='ended' WHERE status='active' AND ends_at IS NOT NULL AND ends_at < datetime('now')").run();
 }
 
+// =========================================================================
+//  BUY BOX (Koopblok) — kazanan teklif secimi (ulke bazli)
+// =========================================================================
+// Offer o ulkeye acik mi? (ship_countries bos = her yere acik, geriye uyumlu)
+function offerOpenToCountry(shipCountries, country) {
+  const list = String(shipCountries || '').split(',').map(s => s.trim()).filter(Boolean);
+  return list.length === 0 || list.includes(country);
+}
+// Bir katalog urunu icin kazanan offer (alici ulkesinde, stokta + en ucuz).
+// Satilabilir tum teklifleri (active + incomplete) kapsar — guvenli katman: eski urunler incomplete.
+function buyBoxOffer(catalogProductId, country) {
+  if (!catalogProductId) return null;
+  const offers = db.prepare(`SELECT o.*, p.stock AS current_stock, s.name AS store_name, s.slug AS store_slug
+    FROM offers o JOIN products p ON p.id=o.product_id
+    JOIN stores s ON s.id=o.store_id AND s.status='active'
+    WHERE o.catalog_product_id=? AND o.status IN ('active','incomplete') AND o.product_id IS NOT NULL`).all(catalogProductId);
+  const eligible = offers.filter(o => offerOpenToCountry(o.ship_countries, country));
+  if (!eligible.length) return null;
+  const inStock = eligible.filter(o => o.current_stock > 0);
+  const pool = inStock.length ? inStock : eligible;
+  pool.sort((a, b) => a.price_cents - b.price_cents || a.id - b.id);
+  return pool[0];
+}
+// Bir katalog urununu satan tum teklifler (urun sayfasinda "diger saticilar" icin)
+function offersForCatalog(catalogProductId, country) {
+  if (!catalogProductId) return [];
+  const offers = db.prepare(`SELECT o.*, s.name AS store_name, s.slug AS store_slug, p.id AS pid,
+      p.stock AS current_stock
+    FROM offers o JOIN stores s ON s.id=o.store_id AND s.status='active'
+    JOIN products p ON p.id=o.product_id
+    WHERE o.catalog_product_id=? AND o.status IN ('active','incomplete')`).all(catalogProductId);
+  return offers.filter(o => offerOpenToCountry(o.ship_countries, country))
+    .sort((a, b) => a.price_cents - b.price_cents || a.id - b.id);
+}
+
 // Aktif sponsorlu urunler (vitrin enjeksiyonu). catSlug verilirse o kategoriyle sinirli.
 function activeSponsoredProducts(catSlug) {
   const rows = db.prepare(`SELECT p.*, s.name AS store_name, s.slug AS store_slug, c.slug AS cat_slug,
+      (SELECT ship_countries FROM offers o WHERE o.product_id=p.id ORDER BY o.id LIMIT 1) AS ship_countries,
       (SELECT COUNT(*) FROM reviews WHERE product_id=p.id) AS rating_count,
       (SELECT COALESCE(AVG(rating),0) FROM reviews WHERE product_id=p.id) AS rating_avg
       FROM ads a JOIN products p ON p.id=a.product_id
@@ -1560,8 +1654,11 @@ add('GET', '/sitemap.xml', (ctx) => {
 add('POST', '/cart/add', (ctx) => {
   if (!requireLogin(ctx)) return;
   const pid = ctx.body.product_id;
-  const prod = db.prepare("SELECT p.id, p.stock FROM products p JOIN stores s ON s.id=p.store_id AND s.status='active' WHERE p.id=?").get(pid);
+  const prod = db.prepare(`SELECT p.id, p.stock,
+      (SELECT ship_countries FROM offers o WHERE o.product_id=p.id ORDER BY o.id LIMIT 1) AS ship_countries
+    FROM products p JOIN stores s ON s.id=p.store_id AND s.status='active' WHERE p.id=?`).get(pid);
   if (!prod) { ctx.flashMsg(ctx.t('fl_product_notfound')); return ctx.redirect('/'); }
+  if (!offerOpenToCountry(prod.ship_countries, ctx.country)) { ctx.flashMsg(ctx.t('bb_country_unavailable')); return ctx.redirect('/'); }
   if (prod.stock <= 0) { ctx.flashMsg(ctx.t('fl_out_of_stock')); return ctx.redirect('/product/' + pid); }
   db.prepare(`INSERT INTO cart_items (user_id, product_id, qty) VALUES (?,?,1)
     ON CONFLICT(user_id, product_id) DO UPDATE SET qty = qty + 1`).run(ctx.user.id, pid);
@@ -1611,6 +1708,10 @@ add('GET', '/checkout', (ctx) => {
   if (!requireLogin(ctx)) return;
   const rows = cartRows(ctx.user.id);
   if (!rows.length) { ctx.flashMsg(ctx.t('fl_cart_empty')); return ctx.redirect('/cart'); }
+  if (rows.some(r => !offerOpenToCountry(r.ship_countries, ctx.country))) {
+    ctx.flashMsg(ctx.t('bb_country_unavailable'));
+    return ctx.redirect('/cart');
+  }
   // 2+ aktif saglayici varsa musteri checkout'ta secer
   const providers = payment.activeProvidersFor(rows[0].currency);
   ctx.title = 'Odeme';
@@ -1737,6 +1838,11 @@ add('POST', '/checkout', async (ctx) => {
   if (!requireLogin(ctx)) return;
   const rows = cartRows(ctx.user.id);
   if (!rows.length) { ctx.flashMsg(ctx.t('fl_cart_empty')); return ctx.redirect('/cart'); }
+  const shipCountry = config.shipCountryOptions.includes(ctx.body.country) ? ctx.body.country : '';
+  if (!shipCountry || rows.some(r => !offerOpenToCountry(r.ship_countries, shipCountry))) {
+    ctx.flashMsg(ctx.t('bb_country_unavailable'));
+    return ctx.redirect('/cart');
+  }
   if (!rateOk('checkout:' + clientIp(ctx.req), 20, 600000)) { ctx.flashMsg(ctx.t('fl_too_many')); return ctx.redirect('/cart'); }
   if (!ctx.body.terms) { ctx.flashMsg(ctx.t('fl_terms_required')); return ctx.redirect('/checkout'); }
   const b = ctx.body;

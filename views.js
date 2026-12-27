@@ -20,6 +20,11 @@ function layout(ctx, body) {
     </nav>` : '';
 
   const prefs = `
+    <form action="/country" method="post" class="prefs" title="${esc(t('bb_country_hint'))}">
+      <select name="country" onchange="this.form.submit()">
+        ${config.shipCountryOptions.map(c => `<option value="${c}"${ctx.country === c ? ' selected' : ''}>${c === 'NL' ? '\u{1F1F3}\u{1F1F1} NL' : c === 'BE' ? '\u{1F1E7}\u{1F1EA} BE' : c}</option>`).join('')}
+      </select>
+    </form>
     <form action="/prefs" method="post" class="prefs">
       <select name="lang" onchange="this.form.submit()">
         ${config.languages.map(l => `<option value="${l}"${ctx.lang === l ? ' selected' : ''}>${esc(i18n.LANGS[l] || l)}</option>`).join('')}
@@ -142,6 +147,7 @@ function productCard(ctx, p, showSeller) {
       ${showSeller ? `<a class="store-link" href="/store/${esc(p.store_slug)}">${esc(p.store_name)}</a>` : ''}
       ${rating}
       <div class="price">${ctx.price(p.price_cents, p.currency)}</div>
+      ${p._otherSellers ? `<a class="more-sellers" href="/product/${p.id}">+${p._otherSellers} ${esc(ctx.t('bb_more_sellers'))}</a>` : ''}
       ${p.stock > 0
         ? `<form action="/cart/add" method="post"><input type="hidden" name="product_id" value="${p.id}"><button class="addbtn" type="submit">${esc(ctx.t('add_to_cart'))}</button></form>`
         : `<button class="addbtn" disabled>${esc(ctx.t('soldout'))}</button>`}
@@ -311,7 +317,7 @@ const pages = {
       ${grid}`);
   },
 
-  product(ctx, { p, agg, reviews, myReview, images, offer }) {
+  product(ctx, { p, agg, reviews, myReview, images, offer, winner, others, isWinner }) {
     const t = ctx.t;
     const avg = agg ? agg.avg : 0, count = agg ? agg.n : 0;
     const canMod = ctx.user && ctx.user.role === 'admin' && ctx.hasPerm && ctx.hasPerm('support');
@@ -376,6 +382,9 @@ const pages = {
           <div class="pd-price">${ctx.price(p.price_cents, p.currency)}</div>
           <p class="pd-desc">${p.description ? esc(p.description) : esc(t('no_desc'))}</p>
           <p class="muted small">${esc(t('stock'))}: ${p.stock}</p>
+          ${(others && others.length) ? (isWinner
+            ? `<div class="bb-badge win">\u{1F3C6} ${esc(t('bb_winner'))}</div>`
+            : `<div class="bb-badge lose">${esc(t('bb_not_winner'))}${winner ? ` — <a href="/product/${winner.product_id}">${esc(t('bb_see_best'))} ${ctx.price(winner.price_cents, winner.currency)}</a>` : ''}</div>`) : ''}
           ${p.stock > 0
             ? `<form action="/cart/add" method="post"><input type="hidden" name="product_id" value="${p.id}"><button class="btn btn-brand big" type="submit">${esc(t('add_to_cart'))}</button></form>`
             : `<button class="btn btn-brand big" disabled>${esc(t('soldout'))}</button>`}
@@ -388,6 +397,19 @@ const pages = {
           </div>` : ''}
         </div>
       </div>
+
+      ${(others && others.length) ? `<div class="other-sellers">
+        <div class="sect-h"><h2>${esc(t('bb_other_sellers'))} (${others.length})</h2></div>
+        <div class="table-wrap"><table class="ptable">
+          <thead><tr><th>${esc(t('th_store'))}</th><th>${esc(t('offer_price'))}</th><th>${esc(t('offer_condition'))}</th><th>${esc(t('offer_delivery'))}</th><th></th></tr></thead>
+          <tbody>${others.map(o => `<tr${winner && o.id === winner.id ? ' class="bb-row"' : ''}>
+            <td>${winner && o.id === winner.id ? '\u{1F3C6} ' : ''}${esc(o.store_name)}</td>
+            <td><strong>${ctx.price(o.price_cents, o.currency)}</strong></td>
+            <td class="small">${esc(o.condition === 'used' ? t('offer_cond_used') : t('offer_cond_new'))}</td>
+            <td class="small muted">${o.delivery_days ? esc(o.delivery_days) + ' ' + esc(t('adv_days')) : '—'}</td>
+            <td><a class="btn btn-light btn-sm" href="/product/${o.pid}">${esc(t('bb_view'))}</a></td></tr>`).join('')}</tbody>
+        </table></div>
+      </div>` : ''}
 
       <div class="reviews-section">
         <div class="sect-h"><h2>${esc(t('rv_title'))} ${count ? `(${count})` : ''}</h2></div>
@@ -579,11 +601,15 @@ const pages = {
       const offerAct = p.offer_id
         ? `<a class="btn btn-light btn-sm" href="/seller/offers/${p.offer_id}/edit">${p.offer_status === 'incomplete' ? esc(t('offer_complete')) : esc(t('offer_edit'))}</a>`
         : '';
+      const bb = p.buybox
+        ? `<span class="badge ok" title="${esc(t('bb_win_tip'))}">\u{1F3C6} ${esc(p.buybox_country || t('bb_won'))}</span>`
+        : (p.catalog_product_id ? `<span class="muted small">${esc(t('bb_lost'))}</span>` : '');
       return `<tr>
       <td><span class="pemoji">${p.emoji || ''}</span> ${esc(p.name)}${p.ean && !String(p.ean).startsWith('MOOZ-') ? `<br><span class="muted small">EAN ${esc(p.ean)}</span>` : ''}</td>
       <td>${esc(p.cat_name || '-')}</td>
       <td><strong>${money(p.price_cents, p.currency)}</strong></td>
       <td>${p.stock}</td>
+      <td>${bb}</td>
       <td>${badge}</td>
       <td class="actions">${offerAct}
         <form action="/seller/products/${p.id}/delete" method="post" style="display:inline" onsubmit="return confirm('Bu urunu sil?')"><button class="link-danger" type="submit">Sil</button></form></td>
@@ -596,7 +622,7 @@ const pages = {
       </div>
       ${incomplete ? `<div class="notice warn">${esc(t('offer_incomplete_note').replace('{n}', incomplete))}</div>` : ''}
       ${products.length ? `<div class="table-wrap"><table class="ptable">
-        <thead><tr><th>Urun</th><th>Kategori</th><th>Fiyat</th><th>Stok</th><th>${esc(t('offer_col_status'))}</th><th></th></tr></thead>
+        <thead><tr><th>Urun</th><th>Kategori</th><th>Fiyat</th><th>Stok</th><th>${esc(t('bb_col'))}</th><th>${esc(t('offer_col_status'))}</th><th></th></tr></thead>
         <tbody>${rows}</tbody></table></div>`
         : '<p class="empty">Henuz urunun yok. <a href="/seller/products/new">Ilk urununu ekle &rarr;</a></p>'}`);
   },
@@ -1508,7 +1534,9 @@ const pages = {
             <div><label>${esc(t('f_city'))}</label><input name="city"></div>
           </div>
           <label>${esc(t('f_country'))}</label>
-          <select name="country"><option>Belcika</option><option>Hollanda</option><option>Turkiye</option></select>
+          <select name="country" required>
+            ${config.shipCountryOptions.map(c => `<option value="${c}"${ctx.country === c ? ' selected' : ''}>${esc(t(c === 'BE' ? 'country_be' : 'country_nl'))}</option>`).join('')}
+          </select>
           ${provChoice}
           <label>${esc(t('pay_method'))}</label>
           <div class="radio-row">
