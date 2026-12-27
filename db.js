@@ -253,6 +253,55 @@ db.exec(`
     settlement_id INTEGER,
     created_at    TEXT NOT NULL DEFAULT (datetime('now'))
   );
+
+  -- =====================================================================
+  --  KATALOG + TEKLIF (offer) modeli — EAN-oncelikli, Buy Box temeli
+  --  GUVENLI KATMAN: mevcut 'products' tablosu korunur; her urun bir
+  --  catalog_product + offer'a koprulenir. Sepet/siparis products uzerinden
+  --  calismaya devam eder; offers ileride Buy Box icin kullanilir.
+  -- =====================================================================
+  -- Markalar (kisitli/gated marka kaydi — ileride devrede)
+  CREATE TABLE IF NOT EXISTS brands (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    name           TEXT NOT NULL,
+    owner_store_id INTEGER REFERENCES stores(id),
+    status         TEXT NOT NULL DEFAULT 'pending',  -- pending | approved
+    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  -- Katalog urunu: saticidan bagimsiz, EAN ile tek, ortak bilgi
+  CREATE TABLE IF NOT EXISTS catalog_products (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    ean                 TEXT UNIQUE,                 -- benzersiz; yoksa MOOZ-<pid> placeholder
+    name                TEXT NOT NULL,
+    brand               TEXT DEFAULT '',
+    description         TEXT DEFAULT '',
+    category_id         INTEGER REFERENCES categories(id),
+    image_url           TEXT DEFAULT '',             -- birincil gorsel (ortak)
+    source              TEXT NOT NULL DEFAULT 'manual', -- manual | external
+    restricted_brand_id INTEGER REFERENCES brands(id), -- doluysa sadece marka sahibi teklif ekler
+    created_at          TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  -- Teklif (offer): bir saticinin bir katalog urunune teklifi — saticiya ozel ne varsa burada
+  CREATE TABLE IF NOT EXISTS offers (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    catalog_product_id INTEGER NOT NULL REFERENCES catalog_products(id),
+    store_id           INTEGER NOT NULL REFERENCES stores(id),
+    product_id         INTEGER REFERENCES products(id),  -- GUVENLI KATMAN koprusu (legacy urun)
+    price_cents        INTEGER NOT NULL DEFAULT 0,
+    currency           TEXT NOT NULL DEFAULT 'EUR',
+    stock              INTEGER NOT NULL DEFAULT 0,
+    condition          TEXT NOT NULL DEFAULT 'new',   -- new | used
+    ship_countries     TEXT DEFAULT '',               -- bos=magazaninki; or. NL,BE
+    delivery_days      TEXT DEFAULT '',               -- or. 1-2 / 3-5 (levertijd)
+    eu_resp_name       TEXT DEFAULT '',               -- GPSR AB sorumlusu (saticiya ozel, zorunlu olacak)
+    eu_resp_address    TEXT DEFAULT '',
+    eu_resp_email      TEXT DEFAULT '',
+    eu_resp_phone      TEXT DEFAULT '',
+    status             TEXT NOT NULL DEFAULT 'active', -- active | incomplete (eksik GPSR) | inactive
+    created_at         TEXT NOT NULL DEFAULT (datetime('now'))
+  );
 `);
 
 // Odeme saglayici satirlarini garanti et (keyler bos; admin panelden girilir)
@@ -335,6 +384,7 @@ ensureColumn('returns', 'settlement_id', 'INTEGER');           // hangi mahsupla
 ensureColumn('seller_orders', 'settlement_id', 'INTEGER');     // hangi mahsuplasmada kapatildi
 ensureColumn('stores', 'settlement_days', "TEXT DEFAULT ''");  // magazanin sectigi kapatma gunleri (CSV, bos=tum izinli gunler)
 ensureColumn('settlements', 'ads_cents', 'INTEGER DEFAULT 0'); // donemde tahsil edilen reklam ucreti
+ensureColumn('products', 'catalog_product_id', 'INTEGER'); // GUVENLI KATMAN: urun -> katalog koprusu
 // Satici KYC / isletme bilgileri
 ensureColumn('stores', 'company_name', "TEXT DEFAULT ''");
 ensureColumn('stores', 'kbo', "TEXT DEFAULT ''");          // ondernemingsnummer
@@ -343,6 +393,40 @@ ensureColumn('stores', 'iban', "TEXT DEFAULT ''");
 ensureColumn('stores', 'phone', "TEXT DEFAULT ''");
 
 seed();
+
+// --- Katalog/offer backfill (GUVENLI KATMAN, idempotent) ----------------
+// Offer'i olmayan her mevcut urun icin: catalog_product bul/olustur + offer olustur.
+// products/cart/order akisina DOKUNMAZ; her acilista guvenle tekrar calisir.
+function backfillCatalog() {
+  const prods = db.prepare(`SELECT p.* FROM products p
+    WHERE NOT EXISTS (SELECT 1 FROM offers o WHERE o.product_id = p.id)`).all();
+  if (!prods.length) return;
+  const findCatByEan = db.prepare('SELECT id FROM catalog_products WHERE ean = ?');
+  const insCat = db.prepare(`INSERT INTO catalog_products (ean, name, brand, description, category_id, image_url, source)
+    VALUES (?, ?, '', ?, ?, ?, 'manual')`);
+  const insOffer = db.prepare(`INSERT INTO offers (catalog_product_id, store_id, product_id, price_cents, currency, stock, condition, status)
+    VALUES (?, ?, ?, ?, ?, ?, 'new', ?)`);
+  const linkProd = db.prepare('UPDATE products SET catalog_product_id = ? WHERE id = ?');
+  db.exec('BEGIN');
+  try {
+    for (const p of prods) {
+      const ean = 'MOOZ-' + p.id;                 // eski urunlerde gercek EAN yok -> placeholder
+      const cat = findCatByEan.get(ean);
+      const catId = cat ? cat.id
+        : Number(insCat.run(ean, p.name, p.description || '', p.category_id, p.image_url || '').lastInsertRowid);
+      // GPSR (AB sorumlusu) henuz girilmedi -> offer 'incomplete' (ileride satici doldurur)
+      insOffer.run(catId, p.store_id, p.id, p.price_cents, p.currency || 'EUR', p.stock, 'incomplete');
+      linkProd.run(catId, p.id);
+    }
+    db.exec('COMMIT');
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  }
+  console.log('Katalog backfill: ' + prods.length + ' urun -> catalog_product + offer');
+}
+backfillCatalog();
+db.backfillCatalog = backfillCatalog; // yeni urun eklenince server.js cagirir (idempotent)
 
 // Ana sahip admin'e tum yetkiler (*). Personel adminler kendi yetkileriyle kalir.
 db.exec("UPDATE users SET permissions='*' WHERE email='admin@mooz.store' AND (permissions IS NULL OR permissions='')");

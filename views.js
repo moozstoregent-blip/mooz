@@ -617,6 +617,7 @@ const pages = {
     // Yetkiye gore bolum erisim linkleri
     const navLinks = [];
     if (ctx.hasPerm('staff')) navLinks.push(`<a class="btn btn-light" href="/admin/staff">${esc(t('ad_nav_staff'))}</a>`);
+    if (ctx.hasPerm('staff')) navLinks.push(`<a class="btn btn-light" href="/admin/catalog">${esc(t('cat_nav'))}</a>`);
     if (ctx.hasPerm('marketing')) navLinks.push(`<a class="btn btn-light" href="/admin/coupons">${esc(t('ad_nav_coupons'))}</a>`);
     if (ctx.hasPerm('marketing')) navLinks.push(`<a class="btn btn-light" href="/admin/ads">${esc(t('adv_admin_nav'))}</a>`);
     if (ctx.hasPerm('finance')) navLinks.push(`<a class="btn btn-light" href="/admin/payments">${esc(t('pay_nav'))}</a>`);
@@ -1097,6 +1098,30 @@ const pages = {
       <div class="sect-h"><h2>${esc(t('adv_all'))}</h2></div>
       <div class="table-wrap"><table class="ptable">
         <thead><tr><th>${esc(t('th_store'))}</th><th>${esc(t('adv_col_type'))}</th><th>${esc(t('adv_col_subject'))}</th><th>${esc(t('adv_col_dur'))}</th><th>${esc(t('po_th_amount'))}</th><th>${esc(t('st_status'))}</th><th>${esc(t('th_action'))}</th></tr></thead>
+        <tbody>${body}</tbody></table></div>`);
+  },
+
+  // Katalog gorunurlugu (read-only) — EAN/offer modelinin temeli
+  adminCatalog(ctx, { rows, stats }) {
+    const t = ctx.t;
+    const body = rows.length ? rows.map(cp => `<tr>
+      <td class="small"><code>${esc(cp.ean || '—')}</code></td>
+      <td><strong>${esc(cp.name)}</strong></td>
+      <td class="muted small">${esc(cp.cat_name || '—')}</td>
+      <td style="text-align:center">${cp.seller_count}</td>
+      <td style="text-align:center">${cp.offer_count}</td></tr>`).join('')
+      : `<tr><td colspan="5" class="muted">${esc(t('cat_none'))}</td></tr>`;
+    return layout(ctx, `
+      <div class="panel-head admin"><div><h1>${esc(t('cat_title'))}</h1><p class="muted">${esc(t('cat_sub'))}</p></div>
+        <a class="btn btn-light" href="/admin">&larr; ${esc(t('st_back'))}</a></div>
+      <div class="notice">${esc(t('cat_info'))}</div>
+      <div class="stat-row">
+        <div class="stat-box"><div class="stat-k">${esc(t('cat_stat_catalog'))}</div><div class="stat-v">${stats.catalog}</div></div>
+        <div class="stat-box"><div class="stat-k">${esc(t('cat_stat_offers'))}</div><div class="stat-v">${stats.offers}</div></div>
+        <div class="stat-box"><div class="stat-k">${esc(t('cat_stat_incomplete'))}</div><div class="stat-v ${stats.incomplete ? 'neg' : ''}">${stats.incomplete}</div></div>
+      </div>
+      <div class="table-wrap"><table class="ptable">
+        <thead><tr><th>${esc(t('cat_col_ean'))}</th><th>${esc(t('cat_col_name'))}</th><th>${esc(t('cat_col_cat'))}</th><th>${esc(t('cat_col_sellers'))}</th><th>${esc(t('cat_col_offers'))}</th></tr></thead>
         <tbody>${body}</tbody></table></div>`);
   },
 

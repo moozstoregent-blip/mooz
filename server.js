@@ -588,6 +588,7 @@ add('POST', '/seller/products', (ctx) => {
   // Ek gorselleri galeri tablosuna kaydet (birincil haric)
   const insImg = db.prepare('INSERT INTO product_images (product_id,url,position) VALUES (?,?,?)');
   imgs.slice(1).forEach((u, i) => insImg.run(pid, u, i + 1));
+  if (db.backfillCatalog) db.backfillCatalog(); // GUVENLI KATMAN: yeni urune catalog_product + offer koprule
   ctx.flashMsg(ctx.t('fl_product_added'));
   ctx.redirect('/seller/products');
 });
@@ -922,6 +923,23 @@ add('POST', '/admin/ads/:id/stop', (ctx) => {
   db.prepare("UPDATE ads SET status='ended', ends_at=datetime('now') WHERE id=? AND status='active'").run(ctx.params.id);
   ctx.flashMsg(ctx.t('adv_fl_stopped'));
   ctx.redirect('/admin/ads');
+});
+
+// --- Katalog gorunurlugu (staff) — EAN/offer modelinin durumu (read-only) ---
+add('GET', '/admin/catalog', (ctx) => {
+  if (!requirePerm(ctx, 'staff')) return;
+  const rows = db.prepare(`SELECT cp.*, c.name AS cat_name,
+      (SELECT COUNT(*) FROM offers o WHERE o.catalog_product_id=cp.id) AS offer_count,
+      (SELECT COUNT(DISTINCT o.store_id) FROM offers o WHERE o.catalog_product_id=cp.id) AS seller_count
+      FROM catalog_products cp LEFT JOIN categories c ON c.id=cp.category_id
+      ORDER BY cp.id DESC LIMIT 200`).all();
+  const stats = {
+    catalog: db.prepare('SELECT COUNT(*) n FROM catalog_products').get().n,
+    offers: db.prepare('SELECT COUNT(*) n FROM offers').get().n,
+    incomplete: db.prepare("SELECT COUNT(*) n FROM offers WHERE status='incomplete'").get().n,
+  };
+  ctx.title = ctx.t('cat_title');
+  ctx.send(pages.adminCatalog(ctx, { rows, stats }));
 });
 
 // Satici: finans / ekstre (mahsuplasma + fatura + odeme gecmisi)
